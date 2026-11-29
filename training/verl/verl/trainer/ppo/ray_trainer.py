@@ -764,6 +764,15 @@ class RayPPOTrainer:
         # Large-batch mode (cpu_dp): several scoring micro-batches, accumulation micro-batches and
         # synchronous updates per step; additionally supports top_p_intersec.
         self.large_batch = bool(self.config.actor_rollout_ref.rollout.get("large_batch", False))
+        # Balanced 4-GPU mode: work-shared rollout (verl.utils.balanced_rollout) and speed-aware
+        # balance_batch partitions (verl.utils.speed_balance). Both only move work between ranks.
+        _rollout_cfg = self.config.actor_rollout_ref.rollout
+        self.balanced_rollout = bool(_rollout_cfg.get("balanced_rollout", False))
+        self.speed_balance = bool(_rollout_cfg.get("speed_balance", False))
+        if self.speed_balance and not self.config.trainer.balance_batch:
+            raise ValueError("rollout.speed_balance requires trainer.balance_batch=true")
+        self._rollout_queue = None
+        self._rank_speed = None
         _pipeline_strategies = ("only_stu", "top_p_intersec") if self.large_batch else ("only_stu",)
         if self.student_teacher_pipeline and (
             not self.use_mt_opd or not self.use_rm or not self.teacher_forward_overlap
@@ -1533,6 +1542,13 @@ class RayPPOTrainer:
         """
         self.resource_pool_manager.create_resource_pool()
 
+        if self.balanced_rollout:
+            from verl.utils.balanced_rollout import create_queue
+
+            world = int(self.config.trainer.n_gpus_per_node) * int(self.config.trainer.nnodes)
+            # Created before the workers; they look it up by name on their first generate call.
+            self._rollout_queue = create_queue(world)
+
         self.resource_pool_to_cls = {pool: {} for pool in self.resource_pool_manager.resource_pool_dict.values()}
 
         # create actor and rollout
@@ -1758,6 +1774,26 @@ class RayPPOTrainer:
         dataloader_local_path = self._resolve_checkpoint_file(global_step_folder, "data.pt")
         if self.train_dataloader is not None and os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
+            # Older DomainWeightedSampler checkpoints save the within-epoch cursor,
+            # but not its shuffle epoch. Restore that epoch before the loader replays
+            # the cursor, otherwise a resume after epoch 0 samples the wrong rows.
+            batches_in_epoch = dataloader_state_dict.get("_num_yielded")
+            if (
+                self.config.data.get("sampler", {}).get("class_name") == "DomainWeightedSampler"
+                and dataloader_state_dict.get("_index_sampler_state") is None
+                and isinstance(batches_in_epoch, int)
+                and not self.token_batching
+            ):
+                batches_per_epoch = len(self.train_dataloader)
+                prior_batches = self.global_steps - batches_in_epoch
+                if batches_per_epoch > 0 and prior_batches >= 0 and prior_batches % batches_per_epoch == 0:
+                    sampler_epoch = prior_batches // batches_per_epoch
+                    self.train_dataloader.sampler.epoch = sampler_epoch
+                    print(
+                        f"Restored DomainWeightedSampler epoch={sampler_epoch}, "
+                        f"batches_in_epoch={batches_in_epoch}, global_step={self.global_steps}",
+                        flush=True,
+                    )
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         elif self.train_dataloader is None:
             print("Skipping dataloader state load because train dataloader is disabled.")
@@ -1814,6 +1850,44 @@ class RayPPOTrainer:
             if self.use_rm:
                 self.rm_wg.stop_profile()
 
+    def _speed_estimator(self):
+        if self._rank_speed is None:
+            from verl.utils.speed_balance import RankSpeedEstimator
+
+            rollout_cfg = self.config.actor_rollout_ref.rollout
+            self._rank_speed = RankSpeedEstimator(
+                self.actor_rollout_wg.world_size,
+                ema=float(rollout_cfg.get("speed_balance_ema", 0.5)),
+                min_relative_weight=float(rollout_cfg.get("speed_balance_min_weight", 0.2)),
+            )
+        return self._rank_speed
+
+    def _log_rollout_balance(self, metrics):
+        """Per-rank stats of the work-shared rollout; seeds the speed estimate before any scoring."""
+        from verl.utils.balanced_rollout import rollout_stats_metrics
+
+        finished = ray.get(self._rollout_queue.pop_stats.remote())
+        metrics.update(rollout_stats_metrics(finished))
+        if finished and self.speed_balance:
+            ranks = finished[-1]["ranks"]
+            # Generated tokens per busy second: a first estimate of each rank's relative speed
+            # (decode throughput), replaced by measured scoring speeds after the first scoring.
+            self._speed_estimator().seed([max(r["gen_tokens"], 1) / max(r["busy_s"], 1e-3) for r in ranks])
+
+    def _update_rank_speed(self, scoring_rank_metrics, metrics):
+        seconds = scoring_rank_metrics.get("scoring/seconds")
+        workload = scoring_rank_metrics.get("scoring/workload")
+        if not isinstance(seconds, list) or not isinstance(workload, list):
+            return
+        estimator = self._speed_estimator()
+        if len(seconds) != estimator.world:
+            return
+        estimator.update(workload, seconds)
+        for r, (w, s) in enumerate(zip(workload, seconds, strict=True)):
+            metrics[f"speed_balance/scoring_seconds_rank{r}"] = float(s)
+            metrics[f"speed_balance/scoring_speed_rank{r}"] = float(w) / max(float(s), 1e-6)
+        metrics["speed_balance/scoring_seconds_spread"] = float(max(seconds) - min(seconds))
+
     def _balance_batch(self, batch: DataProto, metrics, logging_prefix="global_seqlen", keep_minibatch=False):
         """Reorder the data on single controller such that each dp rank gets similar total tokens"""
         attention_mask = batch.batch["attention_mask"]
@@ -1821,7 +1895,20 @@ class RayPPOTrainer:
         global_seqlen_lst = batch.batch["attention_mask"].view(batch_size, -1).sum(-1)  # (train_batch_size,)
         global_seqlen_lst = calculate_workload(global_seqlen_lst)
         world_size = self.actor_rollout_wg.world_size
-        if keep_minibatch:
+        speed_weights = self._rank_speed.weights() if (self.speed_balance and self._rank_speed is not None) else None
+        if speed_weights is not None and not keep_minibatch:
+            from verl.utils.speed_balance import weighted_equal_size_partitions
+
+            # Equal-size partitions whose workloads follow the ranks' measured scoring speeds.
+            global_partition_lst = weighted_equal_size_partitions(
+                [float(w) for w in global_seqlen_lst.tolist()], speed_weights
+            )
+            loads = [float(sum(global_seqlen_lst[i] for i in part)) for part in global_partition_lst]
+            total_load = max(sum(loads), 1e-9)
+            for r in range(world_size):
+                metrics[f"speed_balance/weight_rank{r}"] = float(speed_weights[r])
+                metrics[f"speed_balance/workload_share_rank{r}"] = loads[r] / total_load
+        elif keep_minibatch:
             # Decouple the DP balancing and mini-batching.
             minibatch_size = self.config.actor_rollout_ref.actor.get("ppo_mini_batch_size")
             minibatch_num = len(global_seqlen_lst) // minibatch_size
@@ -2143,6 +2230,8 @@ class RayPPOTrainer:
 
                         timing_raw.update(gen_batch_output.meta_info["timing"])
                         gen_batch_output.meta_info.pop("timing", None)
+                        if self._rollout_queue is not None:
+                            self._log_rollout_balance(metrics)
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         if self.reward_fn is None:
@@ -2245,6 +2334,8 @@ class RayPPOTrainer:
                                 else:
                                     scoring_output = self.actor_rollout_wg.compute_log_prob(batch)
                                 scoring_rank_metrics = scoring_output.meta_info.pop("metrics", None)
+                                if scoring_rank_metrics and self.speed_balance:
+                                    self._update_rank_speed(scoring_rank_metrics, metrics)
                                 if scoring_rank_metrics:
                                     for _k, _v in scoring_rank_metrics.items():
                                         _v = _v if isinstance(_v, list) else [_v]

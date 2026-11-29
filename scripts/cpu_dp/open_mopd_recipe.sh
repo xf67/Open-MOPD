@@ -21,6 +21,9 @@
 #                                   MAX_RESPONSE_LENGTH: a fast full-batch host-memory check)
 #   OPENMOPD_PHASE_LOG=1           (driver prints phase boundaries with its RSS and MemAvailable)
 #   OPENMOPD_TOPK_ANALYSIS_ROWS=256 (rows sampled for the val-topk diagnostics; 0 = all rows, +~12 GB host)
+#   BALANCED=true                  (balanced 4-GPU mode: work-shared rollout + speed-aware scoring/update
+#                                   partitions, for a GPU slowed by another process; same loss. Or set
+#                                   BALANCED_ROLLOUT / SPEED_BALANCE separately.)
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -90,6 +93,9 @@ overrides=(
   actor_rollout_ref.rollout.scoring_token_budget="${SCORING_TOKEN_BUDGET:-24576}"
   actor_rollout_ref.rollout.train_token_budget="${TRAIN_TOKEN_BUDGET:-24576}"
   actor_rollout_ref.rollout.accum_ring_slots="${ACCUM_RING_SLOTS:-4}"
+  # balanced 4-GPU mode (off by default: identical to the plain recipe)
+  actor_rollout_ref.rollout.balanced_rollout="${BALANCED_ROLLOUT:-${BALANCED:-false}}"
+  actor_rollout_ref.rollout.speed_balance="${SPEED_BALANCE:-${BALANCED:-false}}"
   # trainer: validation (128 fixed random prompts), checkpoints, logging
   trainer.total_epochs="${TOTAL_EPOCHS:-3}"
   trainer.test_freq="${TEST_FREQ:-20}"

@@ -69,6 +69,15 @@ train_token_budget: 24576
 # Pinned landing slots for gradient D2H (each = largest FSDP flat parameter).
 accum_ring_slots: 4
 
+# Balanced 4-GPU mode (cpu_dp): share rollout work across ranks through one Ray queue, and size
+# each rank's scoring/update partition by its measured scoring speed. Loss is unchanged.
+balanced_rollout: false
+balanced_rollout_lookahead: 4
+balanced_rollout_steal_chunk: 2
+speed_balance: false
+speed_balance_ema: 0.5
+speed_balance_min_weight: 0.2
+
 # Transfer and release each completed FSDP layer's gradient during backward.
 pipeline_gradient_offload: true
 

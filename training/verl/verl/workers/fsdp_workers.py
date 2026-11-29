@@ -19,6 +19,7 @@ import datetime
 import json
 import logging
 import os
+import time
 import warnings
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -1773,6 +1774,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         parts = {key: [] for key in keys}
         version = self.actor_optimizer.version
         timing = {"cycles": 0, "padded_positions": 0, "real_tokens": 0}
+        scoring_start = time.perf_counter()
         for rows in groups:
             first, last = rows[0], rows[-1] + 1
             keep_prompt = max(prompt_lengths[r] for r in rows)
@@ -1803,6 +1805,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             timing["real_tokens"] += sum(prompt_lengths[r] + response_lengths[r] for r in rows)
         if self.actor_optimizer.version != version:
             raise RuntimeError("large_batch scoring changed the policy version")
+        torch.cuda.synchronize()
+        # This rank's own scoring time and workload (same units as trainer._balance_batch) feed
+        # the speed-aware partition (rollout.speed_balance).
+        from verl.utils.seqlen_balancing import calculate_workload
+
+        scoring_seconds = time.perf_counter() - scoring_start
+        seqlens = np.asarray(prompt_lengths, dtype=np.float64) + np.asarray(response_lengths, dtype=np.float64)
+        scoring_workload = float(calculate_workload(seqlens).sum())
         check_metrics = {}
         if os.environ.get("OPENMOPD_SCORING_CHECK", "0") == "1" and len(groups) > 1:
             # Test 4: the same rank batch scored in ONE cycle (compacted to the batch maxima)
@@ -1850,6 +1860,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     "scoring/cycles": float(timing["cycles"]),
                     "scoring/padded_positions": float(timing["padded_positions"]),
                     "scoring/real_tokens": float(timing["real_tokens"]),
+                    "scoring/seconds": float(scoring_seconds),
+                    "scoring/workload": scoring_workload,
                     **check_metrics,
                 },
             },

@@ -231,6 +231,15 @@ class RolloutConfig(BaseConfig):
     train_token_budget: int = 24576
     # Pinned landing slots for gradient D2H (each = largest FSDP flat parameter).
     accum_ring_slots: int = 4
+    # Balanced 4-GPU mode (cpu_dp): share rollout work across the ranks through one Ray queue
+    # (verl.utils.balanced_rollout) and size each rank's scoring/update partition by its measured
+    # scoring speed (verl.utils.speed_balance). Neither changes the per-mini-batch loss.
+    balanced_rollout: bool = False
+    balanced_rollout_lookahead: int = 4  # queued requests beyond max_num_seqs per engine
+    balanced_rollout_steal_chunk: int = 2  # prompts taken per steal from another rank
+    speed_balance: bool = False
+    speed_balance_ema: float = 0.5
+    speed_balance_min_weight: float = 0.2  # floor, relative to the mean rank speed
 
     # Single-GPU process budget; reserves 1 GiB outside the PyTorch allocator.
     # vLLM utilization is computed against this capacity instead of the full GPU.

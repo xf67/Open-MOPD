@@ -635,6 +635,56 @@ class vLLMRollout(BaseRollout):
         for key, value in old_sampling_params_args.items():
             setattr(self.sampling_params, key, value)
 
+    def _use_balanced_rollout(self, lora_requests, non_tensor_batch) -> bool:
+        """Work-shared generation across the cpu_dp ranks (verl.utils.balanced_rollout)."""
+        if not self.config.get("balanced_rollout", False):
+            return False
+        if not torch.distributed.is_initialized() or torch.distributed.get_world_size() < 2:
+            return False
+        if lora_requests or "multi_modal_data" in non_tensor_batch:
+            raise ValueError("rollout.balanced_rollout does not support LoRA or multi-modal prompts")
+        if self.config.calculate_log_probs or self.sampling_params.n != 1:
+            raise ValueError("rollout.balanced_rollout requires n == 1 and calculate_log_probs=false")
+        return True
+
+    def _balanced_generate(self, vllm_inputs, sampling_params):
+        from verl.utils.balanced_rollout import balanced_generate, get_queue
+
+        if getattr(self, "_balanced_queue", None) is None:
+            self._balanced_queue = get_queue()
+            self._balanced_calls = 0
+        # Every rank calls generate_sequences the same number of times in the same order
+        # (training steps and validation), so a local counter names the call consistently.
+        self._balanced_calls += 1
+        base = self.sampling_params
+        per_prompt = sampling_params if isinstance(sampling_params, list) else None
+        max_tokens = [p.max_tokens for p in per_prompt] if per_prompt else [base.max_tokens] * len(vllm_inputs)
+
+        def make_params(limit: int):
+            params = base.clone()
+            params.max_tokens = limit
+            return params
+
+        outputs, stats = balanced_generate(
+            self.inference_engine,
+            [item["prompt_token_ids"] for item in vllm_inputs],
+            max_tokens,
+            make_params,
+            queue=self._balanced_queue,
+            call_id=str(self._balanced_calls),
+            rank=torch.distributed.get_rank(),
+            max_running=int(self.config.max_num_seqs),
+            lookahead=int(self.config.get("balanced_rollout_lookahead", 4)),
+            steal_chunk=int(self.config.get("balanced_rollout_steal_chunk", 2)),
+        )
+        print(
+            f"[balanced rollout] call {self._balanced_calls} rank {stats['rank']}: own {stats['own_done']}/"
+            f"{stats['prompts']}, stolen {stats['stolen_done']}, {stats['gen_tokens']} tokens, "
+            f"busy {stats['busy_s']:.0f}s, wait {stats['wait_s']:.0f}s",
+            flush=True,
+        )
+        return outputs
+
     @GPUMemoryLogger(role="vllm rollout spmd", logger=logger)
     @torch.no_grad()
     def generate_sequences(self, prompts: DataProto, **kwargs) -> DataProto:
@@ -763,12 +813,15 @@ class vLLMRollout(BaseRollout):
                     params = self.sampling_params.clone()
                     params.max_tokens = limit
                     sampling_params.append(params)
-            outputs = self.inference_engine.generate(
-                prompts=vllm_inputs,  # because we have already convert it to prompt token id
-                sampling_params=sampling_params,
-                lora_request=lora_requests,
-                use_tqdm=False,
-            )
+            if self._use_balanced_rollout(lora_requests, non_tensor_batch):
+                outputs = self._balanced_generate(vllm_inputs, sampling_params)
+            else:
+                outputs = self.inference_engine.generate(
+                    prompts=vllm_inputs,  # because we have already convert it to prompt token id
+                    sampling_params=sampling_params,
+                    lora_request=lora_requests,
+                    use_tqdm=False,
+                )
 
             # TODO(sgm): disable logprob when recompute_log_prob is enable
             # if n = 1: (bs, response_length) ; if n > 1: (bs * n, response_length)
