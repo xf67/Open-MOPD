@@ -102,14 +102,14 @@ Default single-GPU and cpu_dp behaviour is unchanged when it is off.
 * **Per-domain response limit**: `+data.response_length_domains=[...] +data.response_length_values=[...]`
   set a per-prompt vLLM `max_tokens` during training (validation keeps one limit); responses are
   still padded to `data.max_response_length`.
-* **GPU budget while vLLM sleeps**: `gpu_memory_limit_gb` caps PyTorch's allocator, and vLLM's sleep
-  allocator unmaps the KV cache's pages but leaves its blocks counted by PyTorch, so training got
-  ~10 GiB less than the budget (the first full-size trial OOMed on a 24,576-token micro-batch with
-  12.4 GiB physically in use). In large-batch mode `update_actor` runs inside
-  `memory_utils.unbacked_memory_allowance()`, which raises the cap by `memory_reserved - device used`
-  (a lower bound on the unbacked bytes, so backed memory stays within the budget) and restores it on
-  exit; the cached blocks are returned before vLLM wakes (`OPENMOPD_RELEASE_CACHE=1`, set by the
-  recipe). Metrics: `memory/update_kv_allowance_gib`, `memory/update_backed_gib_max`.
+* **GPU budget while vLLM sleeps**: PyTorch's allocator is not capped (`set_gpu_memory_limit` was
+  removed on 2026-12-01). vLLM's sleep allocator unmaps the KV cache's pages but leaves its blocks
+  counted by PyTorch, so a PyTorch cap also counted the slept KV cache (~8 GiB) and made a bs64
+  single-micro-batch update OOM at 15 GiB physically in use. `gpu_memory_limit_gb` now only sizes vLLM
+  (`gpu_memory_utilization` scaling and the KV-cache check); bound GPU use with the KV size and token
+  budgets, and watch nvidia-smi. The training phase's cached blocks are returned before vLLM wakes
+  (`OPENMOPD_RELEASE_CACHE=1`, set by the recipe). The old metrics `memory/update_kv_allowance_gib` and
+  `memory/update_backed_gib_max` are no longer emitted.
 * **Driver host memory** (`ray_trainer._release_step_data`): at batch 1024 x 16K x top-16 every
   [rows, T, K] tensor is 1 GiB. The driver holds the batch (~10 GB), the scoring output (~6 GB,
   including keys already popped from the batch) and ~16 metric temporaries of the top-k analysis

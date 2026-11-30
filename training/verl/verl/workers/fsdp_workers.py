@@ -321,13 +321,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if self._cpu_dp:
             node = cpu_dp.bind_numa()
             print(f"CPU_DP rank={self.rank} gpu_numa_node={node} cpus={len(os.sched_getaffinity(0))}", flush=True)
-        memory_limit_gb = self.config.rollout.get("gpu_memory_limit_gb")
-        if memory_limit_gb is not None:
-            if (world_size != 1 and not self._cpu_dp) or device_name != "cuda":
-                raise ValueError("gpu_memory_limit_gb requires a single CUDA GPU or rollout.cpu_dp (per-GPU budget)")
-            from verl.utils.memory_utils import set_gpu_memory_limit
-
-            set_gpu_memory_limit(memory_limit_gb)
         # TODO(sgm): support FSDP hybrid shard for larger model
         self.device_mesh = create_device_mesh(world_size=world_size, fsdp_size=self.config.actor.fsdp_config.fsdp_size)
 
@@ -1406,18 +1399,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
             # perform training
             with Timer(name="update_policy", logger=None) as timer:
-                if self._large_batch():
-                    # vLLM is asleep: let training use the slept KV cache's share of the GPU budget.
-                    from verl.utils.memory_utils import unbacked_memory_allowance
-
-                    get_torch_device().reset_peak_memory_stats()
-                    with unbacked_memory_allowance() as unbacked:
-                        metrics = self.actor.update_policy(data=data)
-                    peak = get_torch_device().max_memory_allocated()
-                    metrics["memory/update_kv_allowance_gib"] = unbacked / 1024**3
-                    metrics["memory/update_backed_gib_max"] = (peak - unbacked) / 1024**3  # upper bound
-                else:
-                    metrics = self.actor.update_policy(data=data)
+                metrics = self.actor.update_policy(data=data)
             if replica_checksum is not None:
                 metrics["cpu_dp/replicas_identical"] = 1.0
                 metrics["cpu_dp/replica_checksum_mod1e6"] = float(replica_checksum % 1000003)
