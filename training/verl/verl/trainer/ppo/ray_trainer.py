@@ -2325,6 +2325,20 @@ class RayPPOTrainer:
                             batch.meta_info["reward_weight_mode"] = reward_weight_mode
                             batch.meta_info["teacher_temperature"] = teacher_temperature
                             batch.meta_info["reward_mode"] = reward_mode
+                            if reward_mode == "mt_opd":
+                                from verl.workers.routed_teacher_scoring import ROUTABLE_STRATEGIES, teacher_row_groups
+
+                                # Unknown domains retain the existing dense uniform fallback.
+                                batch.meta_info["mt_teacher_domains"] = list(self.mt_teacher_domains)
+                                batch.meta_info["mt_route_before_forward"] = bool(
+                                    OmegaConf.select(self.config, "mt_opd.route_before_forward", default=True)
+                                    and self.mt_domain_weighting == "domain_routing"
+                                    and self.mt_conflict_policy == "none"
+                                    and strategy in ROUTABLE_STRATEGIES
+                                    and teacher_row_groups(
+                                        batch.non_tensor_batch.get("domain"), self.mt_teacher_domains
+                                    ) is not None
+                                )
                             batch.meta_info["top_p_intersec_p"] = self.config.actor_rollout_ref.rollout.get("top_p_intersec_p", 0.99)
                             
                             scoring_timer = "compute_log_prob_and_teacher" if self.teacher_forward_overlap else "compute_log_prob"
@@ -2549,13 +2563,17 @@ class RayPPOTrainer:
                                         rm_scores=batch.batch["rm_scores"],
                                     )
                                 )
-                                metrics.update(
-                                    compute_teacher_conflict_metrics(
-                                        teacher_logprobs=teacher_logps,
-                                        response_mask=response_mask,
-                                        domains=domains,
+                                # Missing cross-domain predictions must not masquerade as disagreement.
+                                routed_teachers = bool(batch.meta_info.get("mt_teacher_routed", False))
+                                metrics["mt_opd/route_before_forward"] = float(routed_teachers)
+                                if not routed_teachers:
+                                    metrics.update(
+                                        compute_teacher_conflict_metrics(
+                                            teacher_logprobs=teacher_logps,
+                                            response_mask=response_mask,
+                                            domains=domains,
+                                        )
                                     )
-                                )
                                 if self.large_batch:
                                     # Host memory: only the routed teacher tensors are used from here on.
                                     del teacher_logps

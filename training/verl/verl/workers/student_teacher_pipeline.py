@@ -62,11 +62,20 @@ class StudentTeacherPipeline(TeacherLayerPipeline):
             self.hooks.append(module.register_forward_pre_hook(partial(self._student_acquire, name), prepend=True))
             self.hooks.append(module.register_forward_hook(partial(self._student_release, name)))
 
-    def begin_student(self):
+    def begin_student(self, schedule=None, publish=True):
         self._check_live()
-        if self.scoring or self.expected != 0 or self.active is not None:
+        if self.scoring or self.expected != self.schedule[0] or self.active is not None:
             raise RuntimeError("previous student/teacher cycle is unfinished")
         self.wait_for_student()
+        if not publish and not getattr(self.optimizer, "async_accumulation", False):
+            raise ValueError("deferred scoring publication requires async accumulation")
+        self.publish_student = publish
+        self.restore_weights = self.optimizer.host_weights
+        if not publish and (self.optimizer.pending is not None or self.optimizer.future is not None):
+            self.restore_weights = self.optimizer.scoring_weights
+            if self.restore_weights is None:
+                raise RuntimeError("async scoring has no snapshot of the rollout policy")
+        self.set_schedule(range(len(self.names)) if schedule is None else schedule)
         self.optimizer.start()  # Also support fixed-input scoring without a rollout.
         self.scoring = True
         self.student_released.clear()
@@ -74,7 +83,7 @@ class StudentTeacherPipeline(TeacherLayerPipeline):
         for slot in self.slots.values():
             slot.owner = -1
             slot.ready = None
-        self._stage(0, "", self.teacher_root_last_use)
+        self._stage(self.schedule[0], "", self.teacher_root_last_use)
 
     def prefetch_first(self):
         # Decoder copies are submitted by student post-hooks, never before last use.
@@ -104,7 +113,7 @@ class StudentTeacherPipeline(TeacherLayerPipeline):
         last_use = torch.cuda.Event()
         last_use.record(torch.cuda.current_stream(self.device))
         if name:
-            self._stage(0, name, last_use)
+            self._stage(self.schedule[0], name, last_use)
         else:
             # Teachers have a separate root slot. Restore the student's tied
             # embedding/head as soon as old scoring releases it, before the
@@ -121,8 +130,9 @@ class StudentTeacherPipeline(TeacherLayerPipeline):
             future.result()
 
     def _stage(self, index, name, last_use=None):
-        # Last teacher returns decoder slots to the new student, instead of T0.
-        if index == 0 and self.active is not None and self.active[0] == len(self.names) - 1:
+        # Only the last teacher thread returns slots. Student post-hooks may
+        # still be staging this same teacher when the schedule has one entry.
+        if index == self.schedule[0] and self.active == (self.schedule[-1], threading.get_ident()):
             if not name:
                 # Student root was restored independently. Retain the teacher's
                 # last-use fence for the next cycle's T0 root copy, including
@@ -150,11 +160,12 @@ class StudentTeacherPipeline(TeacherLayerPipeline):
 
     @torch.no_grad()
     def _restore(self, name, last_use):
-        self.optimizer.wait()
+        if self.publish_student:
+            self.optimizer.wait()
         with torch.cuda.device(self.device), self.condition, torch.cuda.stream(self.stream):
             with torch.cuda.nvtx.range(f"openmopd::io::h2d::student_layer_restore::{name or 'root'}"):
                 self.stream.wait_event(last_use)
-                self.optimizer.gpu_weights[name].copy_(self.optimizer.host_weights[name], non_blocking=True)
+                self.optimizer.gpu_weights[name].copy_(self.restore_weights[name], non_blocking=True)
                 ready = torch.cuda.Event()
                 ready.record(self.stream)
             if not self.overlap:
@@ -167,11 +178,12 @@ class StudentTeacherPipeline(TeacherLayerPipeline):
             raise RuntimeError("student scoring skipped a layer")
 
     def finish_cycle(self):
-        if self.expected != 0 or set(self.restores) != set(self.slots):
-            raise RuntimeError("all teachers must run before restoring the student")
+        if self.expected != self.schedule[0] or set(self.restores) != set(self.slots):
+            raise RuntimeError("all scheduled teachers must run before restoring the student")
         # Publish the CPU version; GPU readiness is guarded by each student's
         # pre-forward hook, rather than an all-layer barrier before training.
-        self.optimizer.publish()
+        if self.publish_student:
+            self.optimizer.publish()
         self.scoring = False
         if not self.overlap:
             self.wait_for_student()

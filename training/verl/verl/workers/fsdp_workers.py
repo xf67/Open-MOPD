@@ -1642,9 +1642,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             raise ValueError("teacher forward overlap requires exactly one fixed teacher micro-batch")
         return self._score_cycle(data)
 
-    def _score_cycle(self, data: DataProto, extra_overlap_masks=False):
+    def _score_cycle(self, data: DataProto, extra_overlap_masks=False, publish_student=True):
         """One S -> T0 -> T1 -> T2 -> S slot-pipeline cycle over one scoring micro-batch."""
         teacher = self.get_fused_worker_by_name("rm")
+        from verl.workers.routed_teacher_scoring import try_score_routed_teachers
+
+        routed = try_score_routed_teachers(self, data, publish_student=publish_student)
+        if routed is not None:
+            return routed
         runner = teacher.prepare_forward_overlap()
         # Deserialized TensorDicts may retain consolidated-storage metadata.
         # Adding student tensors then calling .to() can reinterpret those tensors
@@ -1678,7 +1683,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 cpu_pipeline = self.config.rollout.get("student_teacher_pipeline", False)
                 score_version = self.actor_optimizer.version if cpu_pipeline else None
                 if cpu_pipeline:
-                    pipeline.begin_student()
+                    pipeline.begin_student(publish=publish_student)
                 callback = launch_teacher
                 if cpu_pipeline and not self.config.rollout.pipeline_overlap:
                     callback = lambda: None
@@ -1772,6 +1777,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             keys.pop("overlap_mask")
         tensor_keys = ["input_ids", "attention_mask", "position_ids", "responses", "response_mask"]
         parts = {key: [] for key in keys}
+        routed_cycles = []
         version = self.actor_optimizer.version
         timing = {"cycles": 0, "padded_positions": 0, "real_tokens": 0}
         scoring_start = time.perf_counter()
@@ -1790,6 +1796,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 meta_info=meta,
             )
             output = self._score_cycle(sub, extra_overlap_masks=top_p)
+            if output.meta_info["scoring_policy_version"] != version:
+                raise RuntimeError("scoring micro-batches used different policy versions")
+            routed_cycles.append(output.meta_info.get("mt_teacher_routed", False))
             for key, pad in keys.items():
                 if key not in output.batch.keys():
                     raise RuntimeError(f"large_batch scoring output lacks {key}")
@@ -1855,6 +1864,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 "opd_pipeline": True,
                 "scoring_policy_version": version,
                 "learner_policy_version": version,
+                "mt_teacher_routed": all(routed_cycles),
                 # Per-rank values: DataProto.concat collects "metrics" into lists (the driver pops them).
                 "metrics": {
                     "scoring/cycles": float(timing["cycles"]),

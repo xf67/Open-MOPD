@@ -122,7 +122,8 @@ class TeacherLayerPipeline:
         self.stream.wait_stream(torch.cuda.current_stream(self.device))
         self.copy_counts = [0] * len(models)
         self.use_counts = [0] * len(models)
-        self.expected = 0
+        self.schedule = tuple(range(len(models)))
+        self.expected = self.schedule[0]
         self.active = None
         self.seen = set()
         self.released = set()
@@ -144,6 +145,20 @@ class TeacherLayerPipeline:
     def _check_live(self):
         if self.closed or self.broken:
             raise RuntimeError("teacher layer pipeline is closed or failed; discard the failed models")
+
+    def set_schedule(self, indices):
+        """Choose nonempty teachers between complete cycles; preserve layer fences."""
+        indices = tuple(indices)
+        if not indices or len(set(indices)) != len(indices) or any(i not in range(len(self.names)) for i in indices):
+            raise ValueError("teacher schedule must contain unique, valid teacher indices")
+        self._check_live()
+        if self.active is not None or self.expected != self.schedule[0] or any(s.in_use for s in self.slots.values()):
+            raise RuntimeError("cannot change teacher schedule during an unfinished cycle")
+        self.schedule = indices
+        self.expected = indices[0]
+
+    def _next_teacher(self, index):
+        return self.schedule[(self.schedule.index(index) + 1) % len(self.schedule)]
 
     def _stage(self, index, name, last_use=None):
         slot = self.slots[name]
@@ -170,7 +185,7 @@ class TeacherLayerPipeline:
         if not self.lock.acquire(blocking=False):
             raise RuntimeError("cannot prime teacher slots during a teacher forward")
         try:
-            if self.expected != 0:
+            if self.expected != self.schedule[0]:
                 raise RuntimeError("previous teacher scoring cycle has not completed")
             self._prime()
         finally:
@@ -178,8 +193,8 @@ class TeacherLayerPipeline:
 
     def _prime(self):
         for name, slot in self.slots.items():
-            if slot.owner is None:
-                self._stage(0, name)
+            if slot.owner != self.schedule[0]:
+                self._stage(self.schedule[0], name)
 
     def _begin(self, index, module, args):
         self._check_live()
@@ -190,7 +205,7 @@ class TeacherLayerPipeline:
         try:
             if index != self.expected:
                 raise RuntimeError(f"expected teacher {self.names[self.expected]}, got {self.names[index]}")
-            if index == 0:
+            if index == self.schedule[0]:
                 self._prime()
             self.active = (index, threading.get_ident())
             self.seen = set()
@@ -232,7 +247,7 @@ class TeacherLayerPipeline:
         handle._use_unsharded_views(as_params=False)
         slot.in_use = False
         self.released.add(name)
-        self._stage((index + 1) % len(self.names), name, last_use)
+        self._stage(self._next_teacher(index), name, last_use)
 
     def _finish(self, index, module, args, output):
         if self.active != (index, threading.get_ident()):
@@ -244,7 +259,7 @@ class TeacherLayerPipeline:
                 self.broken = True
                 raise RuntimeError("teacher forward skipped FSDP layers; fixed layer execution is required")
             else:
-                self.expected = (index + 1) % len(self.names)
+                self.expected = self._next_teacher(index)
         finally:
             torch.cuda.nvtx.range_pop()
             self.active = None
