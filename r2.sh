@@ -197,6 +197,17 @@ elif [[ "${TEACHER_FORWARD_OVERLAP}" == true && "${TOKEN_BATCHING_ENABLED}" != t
   die "Teacher forward overlap requires one sequence per GPU (batch size = GPU count); set TEACHER_FORWARD_OVERLAP=false"
 fi
 
+#  set either to 0 to fall back.
+#  FAST_DATAPROTO: Ray transfers as out-of-band numpy buffers instead of torch.save.
+#  STREAM_REDUCE (large batch): CPU-DP gradient reduction during the final backward.
+large_batch_speed=0
+if [[ "${LARGE_BATCH}" == true ]]; then large_batch_speed=1; fi
+export OPENMOPD_FAST_DATAPROTO="${OPENMOPD_FAST_DATAPROTO:-1}"
+export OPENMOPD_STREAM_REDUCE="${OPENMOPD_STREAM_REDUCE:-${large_batch_speed}}"
+for var in OPENMOPD_FAST_DATAPROTO OPENMOPD_STREAM_REDUCE; do
+  [[ "${!var}" == 0 || "${!var}" == 1 ]] || die "${var} must be 0 or 1"
+done
+
 [[ "${num_steps}" == null || "${num_steps}" =~ ^[1-9][0-9]*$ ]] || \
     die "OPENMOPD_NUM_STEPS must be a positive integer"
 
@@ -307,6 +318,8 @@ cmd=("${python_bin}" -m verl.trainer.main_ppo
   "trainer.logger=['console','tensorboard']"
   "+ray_kwargs.ray_init.runtime_env.env_vars.CUDA_DEVICE_MAX_CONNECTIONS='${CUDA_DEVICE_MAX_CONNECTIONS}'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_PINNED_ALIGNMENT_MB='${OPENMOPD_PINNED_ALIGNMENT_MB}'"
+  "+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_FAST_DATAPROTO='${OPENMOPD_FAST_DATAPROTO}'"
+  "+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_STREAM_REDUCE='${OPENMOPD_STREAM_REDUCE}'"
   +mt_reward_model_1.enable=True
   "+mt_reward_model_1.model.path=$(hydra_string "${model_root}/Code")"
   +mt_reward_model_1.model.input_tokenizer=null

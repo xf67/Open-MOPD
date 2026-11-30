@@ -2538,7 +2538,16 @@ class RayPPOTrainer:
                                 batch.batch["teacher_on_student_log_probs"] = routed_lp
 
                                 with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
-                                    distillation_output = self.actor_rollout_wg.compute_distillation_reward(batch)
+                                    reward_input = batch
+                                    if self.large_batch and strategy in ("only_stu", "top_p_intersec"):
+                                        # The reward reads only these (dp_actor.compute_distillation_reward);
+                                        # the per-teacher tensors and the rest stay on the driver.
+                                        reward_input = batch.select(batch_keys=[k for k in (
+                                            "student_top_k_log_probs",
+                                            "teacher_on_student_log_probs", "overlap_mask",
+                                        ) if k in batch.batch.keys()], non_tensor_batch_keys=[])
+                                    distillation_output = self.actor_rollout_wg.compute_distillation_reward(reward_input)
+                                    del reward_input
                                     batch = batch.union(distillation_output)
 
                                 response_mask = batch.batch["response_mask"]

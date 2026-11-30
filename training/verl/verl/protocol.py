@@ -304,6 +304,42 @@ def deserialize_tensordict(arr: Any) -> TensorDict:
     return TensorDict(source=decoded_items, batch_size=batch_size, device=device)
 
 
+_FAST_STATE_TAG = "openmopd-fast-dataproto-v1"
+
+
+def _fast_serialize_batch(batch):
+    """Each tensor as a flat uint8 numpy view: pickle protocol 5 ships it out of band (no torch.save copies).
+
+    Tensors on an accelerator are copied to host. The receiver always gets host tensors, which is what
+    the torch.save path yields on the CPU-only driver; nested tensors are not supported here.
+    """
+    if batch is None:
+        return None
+    items = {}
+    for key, value in batch.items():
+        if value.is_nested:
+            raise TypeError(f"OPENMOPD_FAST_DATAPROTO does not support nested tensor {key!r}")
+        value = value.detach()
+        if value.device.type != "cpu":
+            value = value.cpu()
+        value = value.contiguous()
+        items[key] = (str(value.dtype).removeprefix("torch."), tuple(value.shape),
+                      value.reshape(-1).view(torch.uint8).numpy())
+    return tuple(batch.batch_size), items
+
+
+def _fast_deserialize_batch(state):
+    if state is None:
+        return None
+    batch_size, items = state
+    tensors = {}
+    for key, (dtype, shape, data) in items.items():
+        # One copy into writable memory: Ray hands out read-only views of its object store.
+        flat = torch.from_numpy(np.array(data, copy=True))
+        tensors[key] = flat.view(getattr(torch, dtype)).view(shape)
+    return TensorDict(source=tensors, batch_size=batch_size)
+
+
 def collate_fn(x: list["DataProtoItem"]):
     batch = []
     non_tensor_batch = []
@@ -386,6 +422,9 @@ class DataProto:
             raise TypeError(f"Indexing with {type(item)} is not supported")
 
     def __getstate__(self):
+        if os.getenv("OPENMOPD_FAST_DATAPROTO", "0") == "1":
+            # Self-describing: the receiver decodes by tag, whatever its own environment says.
+            return (_FAST_STATE_TAG, _fast_serialize_batch(self.batch), self.non_tensor_batch, self.meta_info)
         if version.parse(tensordict.__version__) >= version.parse("0.5.0") and self.batch is not None:
             batch = self.batch.contiguous().consolidate()
         else:
@@ -409,6 +448,10 @@ class DataProto:
             return buffer_bytes, self.non_tensor_batch, self.meta_info
 
     def __setstate__(self, data):
+        if len(data) == 4 and isinstance(data[0], str) and data[0] == _FAST_STATE_TAG:
+            _, batch, self.non_tensor_batch, self.meta_info = data
+            self.batch = _fast_deserialize_batch(batch)
+            return
         batch_deserialized_bytes, non_tensor_batch, meta_info = data
 
         if os.getenv("VERL_DATAPROTO_SERIALIZATION_METHOD") == "numpy":

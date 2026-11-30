@@ -113,6 +113,20 @@ def _node_worker(connection, node, cpus, threads, world, stage_dtype, total, par
                             out.add_(stage[s:e])
                         sumsq += float(torch.dot(out, out))  # FP32 per chunk, FP64 across chunks
                 connection.send((True, (sumsq, time.perf_counter() - start)))
+            elif message[0] == "reduce_ranges":
+                # Same arithmetic as "reduce", restricted to [s, e) offsets of this partition.
+                start = time.perf_counter()
+                sumsq = 0.0
+                with torch.no_grad():
+                    for range_start, range_end in message[1]:
+                        for s in range(range_start, range_end, _CHUNK):
+                            e = min(s + _CHUNK, range_end)
+                            out = grad_flat[s:e]
+                            out.copy_(stages[0][s:e])
+                            for stage in stages[1:]:
+                                out.add_(stage[s:e])
+                            sumsq += float(torch.dot(out, out))
+                connection.send((True, (sumsq, time.perf_counter() - start)))
             elif message[0] == "adam":
                 _, scale, options, steps, live = message
                 start = time.perf_counter()
@@ -245,7 +259,8 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
         self.ctrl = shared_host.shared_arena(
             f"{_PREFIX}ctrl",
             [("ready", (self.world,), torch.int64), ("published", (1,), torch.int64),
-             ("floats", (8,), torch.float64), ("live", (self.world, len(table)), torch.uint8)],
+             ("floats", (8,), torch.float64), ("live", (self.world, len(table)), torch.uint8),
+             ("param_ready", (self.world, len(table)), torch.int64)],
             creator=owner_rank, register=False,
         )
 
@@ -339,11 +354,22 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
         self.accum_wait_slot_seconds = 0.0
         self.local_sumsq = None
         self.microbatches = 0
+        # Streaming reduction (OPENMOPD_STREAM_REDUCE=1, CPU DP only): during the mini-batch's final
+        # backward every rank marks each parameter whose FP32 accumulator is complete; the owner sums
+        # the ranks' accumulators of fully marked parameters while backward continues.
+        self.stream_reduce = os.environ.get("OPENMOPD_STREAM_REDUCE", "0") == "1" and self.world > 1
+        self.stream_target = None
+        self.stream_thread = None
+        self.stream_stop = threading.Event()
+        self.stream_result = None
         self.accum_thread = threading.Thread(target=self._accumulate_loop, name="cpu-dp-accumulate", daemon=True)
         self.accum_thread.start()
 
-    def begin_microbatch(self):
-        """Call before each training micro-batch forward: one hook firing per layer per backward."""
+    def begin_microbatch(self, final=False):
+        """Call before each training micro-batch forward: one hook firing per layer per backward.
+
+        final: this is the mini-batch's last micro-batch (its gradients complete the accumulators).
+        """
         if not self.accumulate:
             return
         if self.pending is not None or self.future is not None:
@@ -351,6 +377,72 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
         self._check_accumulate()
         self.gradient_layers.clear()
         self.microbatches += 1
+        if self.stream_reduce and final and not self.async_accumulation:
+            self.stream_target = self.seq + 1
+            if self.is_owner:
+                if self.stream_thread is not None:
+                    raise RuntimeError("previous streaming reduction was not collected")
+                self.stream_stop.clear()
+                self.stream_result = None
+                self.stream_thread = threading.Thread(
+                    target=self._stream_reduce_loop, args=(self.stream_target,), name="cpu-dp-stream-reduce",
+                    daemon=True,
+                )
+                self.stream_thread.start()
+
+    # ------------------------------------------------------------------ streaming reduction (owner)
+    def _ranges_by_worker(self, indices):
+        """Group parameter indices into per-node-worker lists of contiguous [s, e) partition offsets."""
+        out = []
+        for (_node, first, last) in self.partitions:
+            lo = self.flat_starts[first]
+            runs, run = [], None
+            for index in sorted(i for i in indices if first <= i < last):
+                s, e = self.flat_starts[index] - lo, self.flat_starts[index + 1] - lo
+                if run is not None and run[1] == s:
+                    run[1] = e
+                else:
+                    run = [s, e]
+                    runs.append(run)
+            out.append([tuple(r) for r in runs])
+        return out
+
+    def _reduce_indices(self, indices):
+        """Reduce these parameters on the node workers; returns (sumsq, max worker seconds)."""
+        ranges = self._ranges_by_worker(indices)
+        busy = []
+        for runs, (_process, connection) in zip(ranges, self.workers, strict=True):
+            if runs:
+                connection.send(("reduce_ranges", runs))
+                busy.append(connection)
+        sumsq, seconds = 0.0, 0.0
+        for connection in busy:
+            part, sec = self._receive_from(connection)
+            sumsq += part
+            seconds = max(seconds, sec)
+        return sumsq, seconds
+
+    def _stream_reduce_loop(self, target):
+        try:
+            ready_table = self.ctrl["param_ready"]
+            done = torch.zeros(len(self.pairs), dtype=torch.bool)
+            sumsq, busy_seconds = 0.0, 0.0
+            while True:
+                stopping = self.stream_stop.is_set()
+                fresh = (ready_table == target).all(dim=0) & ~done
+                if bool(fresh.any()):
+                    indices = torch.nonzero(fresh).flatten().tolist()
+                    part, seconds = self._reduce_indices(indices)
+                    sumsq += part
+                    busy_seconds += seconds
+                    done[indices] = True
+                elif stopping:
+                    break
+                else:
+                    time.sleep(0.002)
+            self.stream_result = (done, sumsq, busy_seconds, None)
+        except BaseException:
+            self.stream_result = (None, 0.0, 0.0, traceback.format_exc())
 
     def _check_accumulate(self):
         if self.accum_error is not None:
@@ -365,7 +457,7 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
             try:
                 if item is None:
                     return
-                slot, ready, entries = item
+                slot, ready, entries, target = item
                 if self.accum_error is None:
                     ready.synchronize()
                     start = time.perf_counter()
@@ -379,6 +471,9 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
                         else:
                             destination.copy_(source)
                             self.accum_written.add(index)
+                    if target is not None:
+                        # These accumulators are final for this mini-batch (written above, in order).
+                        self.ctrl["param_ready"][self.rank, [index for index, _, _ in entries]] = target
                     self.accum_seconds += time.perf_counter() - start
             except BaseException:
                 self.accum_error = traceback.format_exc()
@@ -422,7 +517,7 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
                     offset += numel
                 ready = torch.cuda.Event()
                 ready.record(self.copy_stream)
-            self.accum_queue.put((slot, ready, entries))
+            self.accum_queue.put((slot, ready, entries, self.stream_target))
         handle.flat_param.grad = None
         handle._use_unsharded_grad_views()
 
@@ -456,6 +551,7 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
             starts.append(acc)
             acc += param.numel()
         starts.append(acc)
+        self.flat_starts = starts
         self.partitions = []
         context = torch.multiprocessing.get_context("spawn")
         group_count = len(self.param_groups)
@@ -527,6 +623,7 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
         if self.accumulate:
             produced = None
             live = self._seal_accumulation()
+            self.stream_target = None
             self.local_sumsq = None
             self.last_accumulate_metrics = {
                 "cpu_dp/accumulate_seconds": self.accum_seconds,
@@ -593,11 +690,28 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
         shared_host.wait_until(lambda: bool(torch.all(ready_flags >= seq)), what=f"CPU DP gradients {seq}")
         wait_seconds = time.perf_counter() - start
         live_any = self.ctrl["live"].amax(dim=0).bool().tolist()
-        for _process, connection in self.workers:
-            connection.send(("reduce",))
-        results = [self._receive_from(connection) for _process, connection in self.workers]
-        reduce_seconds = max(seconds for _sumsq, seconds in results)
-        total_norm = math.sqrt(sum(sumsq for sumsq, _seconds in results))
+        stream_metrics = {}
+        if self.stream_thread is not None:
+            self.stream_stop.set()
+            self.stream_thread.join()
+            self.stream_thread = None
+            done, early_sumsq, early_seconds, error = self.stream_result
+            if error is not None:
+                raise RuntimeError(f"CPU DP streaming reduction failed:\n{error}")
+            remaining = torch.nonzero(~done).flatten().tolist()
+            late_sumsq, reduce_seconds = self._reduce_indices(remaining) if remaining else (0.0, 0.0)
+            total_norm = math.sqrt(early_sumsq + late_sumsq)
+            stream_metrics = {
+                "cpu_dp/stream_reduce_seconds": early_seconds,
+                "cpu_dp/stream_reduced_fraction": float(sum(
+                    self.pairs[i][0].numel() for i in torch.nonzero(done).flatten().tolist()) / self.total),
+            }
+        else:
+            for _process, connection in self.workers:
+                connection.send(("reduce",))
+            results = [self._receive_from(connection) for _process, connection in self.workers]
+            reduce_seconds = max(seconds for _sumsq, seconds in results)
+            total_norm = math.sqrt(sum(sumsq for sumsq, _seconds in results))
         finite = math.isfinite(total_norm)
         adam_seconds = 0.0
         if finite:
@@ -622,6 +736,7 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
             "pipeline/cpu_adam_native_seconds": adam_seconds,
             "cpu_dp/global_grad_norm": total_norm,
             "cpu_dp/skipped": 0.0 if finite else 1.0,
+            **stream_metrics,
             **getattr(self, "last_accumulate_metrics", {}),
         }
 

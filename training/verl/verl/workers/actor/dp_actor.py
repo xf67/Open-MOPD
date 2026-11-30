@@ -764,7 +764,8 @@ class DataParallelPPOActor(BasePPOActor):
         # 3. Compute rm_scores on GPU
         # Move all necessary tensors to GPU (they should already be there if passed from fsdp_workers)
         device = get_device_id()
-        S_ids = data.batch["student_top_k_ids"].to(device)
+        S_ids = data.batch.get("student_top_k_ids", None)  # only the union strategies read the ids
+        if S_ids is not None: S_ids = S_ids.to(device)
         S_logp = data.batch["student_top_k_log_probs"].to(device)
         T_on_S = data.batch["teacher_on_student_log_probs"].to(device)
         
@@ -1267,7 +1268,7 @@ class DataParallelPPOActor(BasePPOActor):
                         for key in ("student_top_k_ids", "union_top_k_ids"):
                             if key in model_inputs and model_inputs[key].dtype != torch.long:
                                 model_inputs[key] = model_inputs[key].long()
-                        self.actor_optimizer.begin_microbatch()
+                        self.actor_optimizer.begin_microbatch(final=mb_index == len(micro_batches) - 1)
                     response_mask = model_inputs["response_mask"]
                     old_log_prob = model_inputs["old_log_probs"]
                     advantages = model_inputs["advantages"]
