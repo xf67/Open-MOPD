@@ -66,7 +66,7 @@ python scripts/cpu_dp/summarize_run.py LOG [LOG ...]                   # step me
 ## Large-batch mode (Open-MOPD recipe: batch 1024, mini-batch 256, 16K responses)
 
 `actor_rollout_ref.rollout.large_batch=true` (`LARGE_BATCH=true` in `r2.sh`; requires
-`cpu_adam_async=false` and the student/teacher pipeline) lifts the one-sequence-per-GPU limits.
+`cpu_adam_async=false` and the student/teacher pipeline, unless opting into DP1 async below) lifts the one-sequence-per-GPU limits.
 Default single-GPU and cpu_dp behaviour is unchanged when it is off.
 
 * **Scoring** (`fsdp_workers._score_large_batch`): each rank's batch is cut into contiguous
@@ -344,3 +344,43 @@ Single GPU at the same global batch: 41.3 s/step, val 0.760 / 0.053 / 0.167 / 0 
 pg_loss 0.035, grad norm 4.0. Host RAM = total - MemAvailable (machine otherwise idle, ~9 GB
 baseline). Memory runs: `memrun_{orig4,dp4}.log` + `mem_*.log` / `gpu_*.log`; upstream sampled
 during `cmp2_up4.log`.
+
+## DP1 large-batch asynchronous updates
+
+This opt-in mode overlaps one CPUAdam update with the next rollout and scoring phase.
+Enable it through the normal launcher (activate the `mopd` environment first):
+
+```bash
+OPENMOPD_N_GPUS_PER_NODE=1 OPENMOPD_TRAIN_BATCH_SIZE=8 OPENMOPD_NUM_STEPS=3 \
+CPU_DP=true LARGE_BATCH=true LARGE_BATCH_CPU_ASYNC=true CPU_ADAM_ASYNC=true \
+TOP_K_STRATEGY=only_stu TOKEN_BATCHING_ENABLED=false \
+bash r2.sh --dry-run
+```
+
+Remove `--dry-run` to train. `LARGE_BATCH_CPU_ASYNC` maps to
+`actor_rollout_ref.rollout.large_batch_cpu_async` (default `false`). Keep
+`actor.ppo_mini_batch_size` equal to the rollout prompt batch and `actor.ppo_epochs=1`:
+exactly one optimizer update is allowed per rollout. This mode requires one GPU,
+`cpu_dp`, shared student weights, the student/teacher pipeline, the CPU optimizer,
+and `only_stu`; multi-GPU async and `top_p_intersec` async are not supported.
+The existing multi-GPU synchronous recipe and its top-p routing remain unchanged.
+
+After backward, the optimizer keeps a pinned BF16 copy of the scoring policy on CPU
+(one additional student-weight copy). CPUAdam may update the normal host weights while
+all scoring micro-batches still use the rollout policy. Intermediate cycles restore
+that snapshot; only the last scoring cycle publishes the updated weights. The learner
+then uses the refreshed current-policy signal. The scoring/rollout versions match;
+the learner version may be zero or one ahead. Validation, checkpoint and final flush
+publish any pending update before consuming or saving weights.
+
+Focused checks (no model downloads):
+
+```bash
+PYTHONPATH=training/verl CUDA_VISIBLE_DEVICES='' python training/verl/tests/cpu_dp/test_large_batch_async_control.py
+PYTHONPATH=training/verl CUDA_VISIBLE_DEVICES=0 python training/verl/tests/cpu_dp/test_large_batch_async.py
+```
+
+The CPU checks cover configuration, launcher gates, publication timing across scoring
+micro-batches, mixed-version rejection and synchronous compatibility. The tiny-model
+GPU test compares CPUAdam with an FP32 AdamW reference, verifies exact old-policy scoring
+across teacher schedules, skips non-finite updates, and exercises final flush/checkpoint reload.

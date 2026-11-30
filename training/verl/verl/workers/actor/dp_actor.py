@@ -1195,12 +1195,15 @@ class DataParallelPPOActor(BasePPOActor):
         # Large-batch mode: several mini-batches (one synchronous update each) and several
         # token-budget micro-batches per mini-batch, accumulated in FP32 on the host.
         large_batch = bool(getattr(self.actor_optimizer, "accumulate", False))
+        large_async = bool(getattr(self.actor_optimizer, "async_accumulation", False))
         token_batch = data.meta_info.get("pipeline_token_batch", False)
         if token_batch and (not pipeline or self.config.use_dynamic_bsz):
             raise ValueError("token batching requires one intact pipeline training batch")
         mini_batch_size = len(data) if token_batch else self.config.ppo_mini_batch_size
         micro_batch_size = len(data) if token_batch else self.config.ppo_micro_batch_size_per_gpu
         mini_batches = data.split(mini_batch_size)
+        if large_async and (len(mini_batches) != 1 or self.config.ppo_epochs != 1):
+            raise ValueError("async accumulation requires one optimizer update per rollout batch")
         if large_batch:
             if self.config.use_dynamic_bsz or token_batch or self.config.ppo_epochs != 1:
                 raise ValueError("large_batch uses its own token-budget micro-batches and ppo_epochs=1")
@@ -1230,6 +1233,7 @@ class DataParallelPPOActor(BasePPOActor):
             logger.warning("CPU data parallel with several micro-batches per mini-batch: averaging rank losses")
 
         metrics = {}
+        signal_logged = False  # print the old-log-prob mode once per update_policy call
         for _ in range(self.config.ppo_epochs):
             for batch_idx, mini_batch in enumerate(mini_batches):
                 large_counts = None
@@ -1383,8 +1387,10 @@ class DataParallelPPOActor(BasePPOActor):
                         if hasattr(self.config, "use_rollout_log_probs") and self.config.use_rollout_log_probs:
                             old_log_prob = model_inputs["old_log_probs"]
                         else:
-                            if on_policy or (pipeline and not large_batch):
-                                print("pipeline_current_signal" if pipeline else "on_policy")
+                            if on_policy or (pipeline and (not large_batch or large_async)):
+                                if not signal_logged:
+                                    print("pipeline_current_signal" if pipeline else "on_policy")
+                                    signal_logged = True
                                 # Pipeline OPD refreshes the current-student signal
                                 # on a fixed old support; it does not apply a PPO
                                 # ratio to log-probs from the earlier scoring model.
@@ -1392,7 +1398,9 @@ class DataParallelPPOActor(BasePPOActor):
                                 # log_prob_for_loss is already 3D for top-k case
                                 old_log_prob = log_prob_for_loss.detach()
                             else:
-                                print("off_policy")
+                                if not signal_logged:
+                                    print("off_policy")
+                                    signal_logged = True
                                 # For off-policy, use stored log probs
                                 # For 3D top-k case, use stored log probs (union or student)
                                 if advantages.dim() == 3:
@@ -1485,7 +1493,7 @@ class DataParallelPPOActor(BasePPOActor):
                     pg_global = torch.tensor([pg_loss_share], dtype=torch.float64)
                     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
                         torch.distributed.all_reduce(pg_global)  # gloo, once per mini-batch
-                    optimizer_metrics = getattr(self.actor_optimizer, "last_metrics", {})
+                    optimizer_metrics = {} if large_async else getattr(self.actor_optimizer, "last_metrics", {})
                     mini_batch_metrics = {
                         **{key: float(sum(values) / len(values)) for key, values in minibatch_metric_lists.items()},
                         "actor/pg_loss": float(pg_global.item()),

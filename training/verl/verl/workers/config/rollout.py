@@ -221,10 +221,12 @@ class RolloutConfig(BaseConfig):
     cpu_dp_node_threads: Optional[int] = None
     cpu_optimizer_threads: int = 8
     pipeline_gradient_offload: bool = True
-    # Large-batch mode (requires cpu_adam_async=false): several scoring micro-batches
+    # Large-batch mode (synchronous by default; opt-in async below): several scoring micro-batches
     # per step, several training micro-batches per mini-batch (gradients accumulated
     # in FP32 on the host) and one synchronous optimizer update per mini-batch.
     large_batch: bool = False
+    # DP1 only, one update per rollout; preserves old scoring weights on CPU.
+    large_batch_cpu_async: bool = False
     # Scoring micro-batch budget in padded positions (n_seqs x longest compacted sequence).
     scoring_token_budget: int = 24576
     # Training micro-batch budget in real (prompt+response) tokens.
@@ -294,6 +296,12 @@ def validate_cpu_adam_config(config):
     async_update = config.get("cpu_adam_async")
     slots = config.get("student_teacher_pipeline", False)
     enabled = slots or config.get("cpu_adam_enabled", False)
+    large_async = config.get("large_batch_cpu_async", False)
+    if large_async and (not slots or not config.get("large_batch", False)
+                        or not config.get("cpu_dp", False) or async_update is not True
+                        or backend != "cpu" or config.get("top_k_strategy", "only_stu") != "only_stu"):
+        raise ValueError("large_batch_cpu_async requires large_batch, cpu_dp, student/teacher slots, "
+                         "cpu_adam_async=true, CPU optimizer and only_stu")
     if backend not in ("cpu", "cuda"):
         raise ValueError("pipeline_optimizer_backend must be 'cpu' or 'cuda'")
     if async_update is not None and not isinstance(async_update, bool):
@@ -309,7 +317,7 @@ def validate_cpu_adam_config(config):
     strategies = ("only_stu", "top_p_intersec") if config.get("large_batch", False) else ("only_stu",)
     if config.get("top_k_strategy", "only_stu") not in strategies:
         raise ValueError(f"CPUAdamPipeline requires OPD top_k_strategy in {strategies}")
-    if config.get("large_batch", False) and async_update is not False:
+    if config.get("large_batch", False) and not large_async and async_update is not False:
         raise ValueError("large_batch requires cpu_adam_async=false (synchronous updates)")
     if config.get("cpu_optimizer_threads", 8) < 1:
         raise ValueError("cpu_optimizer_threads must be positive")

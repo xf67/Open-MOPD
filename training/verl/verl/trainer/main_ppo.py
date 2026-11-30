@@ -62,8 +62,8 @@ def run_ppo(config, task_runner_class=None) -> None:
     if config.actor_rollout_ref.rollout.get("cpu_dp", False):
         from verl.utils import cpu_dp, shared_host
 
-        if config.trainer.nnodes != 1 or config.trainer.n_gpus_per_node < 2:
-            raise ValueError("rollout.cpu_dp requires one node with at least two GPUs")
+        if config.trainer.nnodes != 1 or config.trainer.n_gpus_per_node < 1:
+            raise ValueError("rollout.cpu_dp requires one node with at least one GPU")
         shm_namespace = shared_host.new_namespace()
         os.environ[cpu_dp.ENV] = "1"
         print(f"CPU data parallel: shared host namespace /dev/shm/{shm_namespace}")

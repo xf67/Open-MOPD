@@ -147,7 +147,7 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
 
     def __init__(self, optimizer, model, overlap=True, threads=8, gradient_offload=True,
                  async_update=None, fp32_gradients=False, owner_rank=0, node_threads=None,
-                 accumulate=False, ring_slots=4):
+                 accumulate=False, ring_slots=4, async_accumulation=False):
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
         from torch.distributed.fsdp._runtime_utils import _lazy_init
 
@@ -159,13 +159,17 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
             raise ValueError("SharedCPUAdamPipeline must be constructed before any optimizer updates")
         if not isinstance(model, FSDP) or threads < 1:
             raise ValueError("SharedCPUAdamPipeline requires FSDP1 and a positive CPU thread count")
-        if accumulate and async_update is not False:
+        if accumulate and not async_accumulation and async_update is not False:
             raise ValueError("gradient accumulation (large_batch) requires cpu_adam_async=false")
         self.backend = "cpu"
         self.accumulate = accumulate
         self.fp32_gradients = fp32_gradients
         self.rank = dist.get_rank()
         self.world = dist.get_world_size()
+        if async_accumulation and (self.world != 1 or not accumulate or async_update is not True):
+            raise ValueError("async accumulation requires DP1, accumulate=true and cpu_adam_async=true")
+        self.async_accumulation = async_accumulation
+        self.scoring_weights = None
         self.owner = owner_rank
         self.is_owner = self.rank == owner_rank
         if not 0 <= owner_rank < self.world:
@@ -342,6 +346,8 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
         """Call before each training micro-batch forward: one hook firing per layer per backward."""
         if not self.accumulate:
             return
+        if self.pending is not None or self.future is not None:
+            raise RuntimeError("publish the previous CPU update before reusing the gradient accumulator")
         self._check_accumulate()
         self.gradient_layers.clear()
         self.microbatches += 1
@@ -432,6 +438,8 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
     # ------------------------------------------------------------------ owner setup
     def _start_node_workers(self, table, host_specs, stage_dtype, threads):
         nodes = shared_host.numa_nodes()
+        if self.world == 1:
+            nodes = {self.node: sorted(os.sched_getaffinity(0))}
         node_ids = sorted(nodes)
         # Contiguous parameter blocks of roughly equal size, one per node.
         bounds, target, acc, cut = [0], self.total / len(node_ids), 0, 1
@@ -531,6 +539,16 @@ class SharedCPUAdamPipeline(CPUAdamPipeline):
             produced = torch.cuda.Event()
             produced.record(self.copy_stream)
             live = sorted(self.gradient_norms)
+        if self.async_accumulation:
+            # The next rollout/scoring uses this GPU version while CPUAdam writes host_weights.
+            # Previous restores finished before this backward; no reader still owns the snapshot.
+            start = time.perf_counter()
+            if self.scoring_weights is None:
+                self.scoring_weights = {name: torch.empty_like(value, pin_memory=True)
+                                        for name, value in self.host_weights.items()}
+            for name, value in self.host_weights.items():
+                self.scoring_weights[name].copy_(value)
+            self.last_accumulate_metrics["cpu_dp/scoring_snapshot_seconds"] = time.perf_counter() - start
         self.seq += 1
         options = [self._options(group) for group in self.param_groups]
         self.pending = (None, produced, live, self.max_norm, options)

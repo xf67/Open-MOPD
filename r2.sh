@@ -29,6 +29,8 @@ while (($# > 0)); do
             printf 'CPU data parallel: OPENMOPD_N_GPUS_PER_NODE=4 enables CPU_DP=true (one shared host copy, CPU gradient\n'
             printf '  reduction, one CPUAdam); OPENMOPD_TRAIN_BATCH_SIZE defaults to the GPU count (1 sequence per GPU).\n'
             printf '  CPU_DP_OWNER_RANK=0, CPU_DP_NODE_THREADS=<cpu_optimizer_threads>; the GPU budget is per GPU.\n'
+            printf 'DP1 async accumulation: CPU_DP=true LARGE_BATCH=true LARGE_BATCH_CPU_ASYNC=true CPU_ADAM_ASYNC=true.\n'
+            printf '  Requires one GPU, only_stu, one optimizer update per rollout; keeps a BF16 CPU scoring snapshot.\n'
             exit 0 ;;
         --) shift; break ;;
         -*) die "Unknown option: $1" ;;
@@ -110,8 +112,9 @@ CPU_DP="${CPU_DP:-${cpu_dp_default}}"
 CPU_DP_OWNER_RANK="${CPU_DP_OWNER_RANK:-0}"
 CPU_DP_NODE_THREADS="${CPU_DP_NODE_THREADS:-null}"
 # Large-batch cpu_dp mode: several scoring micro-batches, FP32 host gradient accumulation and
-# one synchronous update per mini-batch (requires CPU_ADAM_ASYNC=false).
+# synchronous by default; LARGE_BATCH_CPU_ASYNC opts into one-update-per-rollout DP1 async.
 LARGE_BATCH="${LARGE_BATCH:-false}"
+LARGE_BATCH_CPU_ASYNC="${LARGE_BATCH_CPU_ASYNC:-false}"
 LOG_PROB_TOP_K="${LOG_PROB_TOP_K:-256}"
 # Keep rollout chunks fixed; merge actual prompt+response tokens before scoring/training.
 # Token batching is single-GPU only.
@@ -135,7 +138,7 @@ for var in USE_CU13 SHARE_STUDENT_WEIGHTS BF16_STUDENT_WEIGHTS OPTIMIZER_OFFLOAD
   TEACHER_LAYER_PIPELINE PIPELINE_GRADIENT_OFFLOAD STEP_MEMORY_ENABLED val_before_train \
   CPU_ADAM_ENABLED PIPELINE_FP32_GRADIENTS TEACHER_PARAM_OFFLOAD \
   VERIFY_WEIGHT_SYNC SKIP_INITIAL_WEIGHT_SYNC ENFORCE_EAGER ENABLE_CHUNKED_PREFILL \
-  ENABLE_PREFIX_CACHING FREE_CACHE_ENGINE TOKEN_BATCHING_ENABLED CPU_DP LARGE_BATCH; do
+  ENABLE_PREFIX_CACHING FREE_CACHE_ENGINE TOKEN_BATCHING_ENABLED CPU_DP LARGE_BATCH LARGE_BATCH_CPU_ASYNC; do
   [[ "${!var}" == true || "${!var}" == false ]] || die "${var} must be true or false"
 done
 [[ "${CPU_ADAM_ASYNC}" == true || "${CPU_ADAM_ASYNC}" == false || "${CPU_ADAM_ASYNC}" == null ]] || \
@@ -161,12 +164,12 @@ done
 if ((num_gpus > 1)); then
   [[ "${CPU_DP}" == true ]] || die "More than one GPU requires CPU_DP=true (the GPU budget is per GPU)"
   [[ "${TOKEN_BATCHING_ENABLED}" == false ]] || die "Token batching is single-GPU only; set TOKEN_BATCHING_ENABLED=false"
+fi
+if [[ "${CPU_DP}" == true ]]; then
   [[ "${CPU_DP_OWNER_RANK}" =~ ^[0-9]+$ ]] && ((CPU_DP_OWNER_RANK < num_gpus)) || \
     die "CPU_DP_OWNER_RANK must be in [0, num_gpus)"
   [[ "${CPU_DP_NODE_THREADS}" == null || "${CPU_DP_NODE_THREADS}" =~ ^[1-9][0-9]*$ ]] || \
     die "CPU_DP_NODE_THREADS must be null or a positive integer"
-else
-  [[ "${CPU_DP}" == false ]] || die "CPU_DP requires more than one GPU"
 fi
 cudagraph_sizes_csv=1
 for ((capture_size = 2; capture_size < max_num_seqs; capture_size *= 2)); do
@@ -175,8 +178,17 @@ done
 if ((max_num_seqs > 1)); then cudagraph_sizes_csv+=",${max_num_seqs}"; fi
 ((train_batch_size % num_gpus == 0)) || die "Train batch size must be divisible by GPU count"
 # A single-GPU token batch is one intact pipeline batch, so its rollout chunk may hold several prompts.
+if [[ "${LARGE_BATCH_CPU_ASYNC}" == true ]]; then
+  ((num_gpus == 1)) || die "LARGE_BATCH_CPU_ASYNC requires exactly one GPU"
+  [[ "${LARGE_BATCH}" == true && "${CPU_DP}" == true && "${CPU_ADAM_ASYNC}" == true ]] || \
+    die "LARGE_BATCH_CPU_ASYNC requires LARGE_BATCH=true CPU_DP=true CPU_ADAM_ASYNC=true"
+  [[ "${STUDENT_TEACHER_PIPELINE}" == true && "${SHARE_STUDENT_WEIGHTS}" == true && "${TEACHER_FORWARD_OVERLAP}" == true ]] || \
+    die "LARGE_BATCH_CPU_ASYNC requires shared student weights and the student/teacher scoring pipeline"
+  [[ "${PIPELINE_OPTIMIZER_BACKEND}" == cpu && "${TOP_K_STRATEGY}" == only_stu && "${TOKEN_BATCHING_ENABLED}" == false ]] || \
+    die "LARGE_BATCH_CPU_ASYNC requires CPU optimizer, only_stu, TOKEN_BATCHING_ENABLED=false"
+fi
 if [[ "${LARGE_BATCH}" == true ]]; then
-  [[ "${CPU_ADAM_ASYNC}" == false ]] || die "LARGE_BATCH=true requires CPU_ADAM_ASYNC=false"
+  [[ "${CPU_ADAM_ASYNC}" == false || "${LARGE_BATCH_CPU_ASYNC}" == true ]] || die "LARGE_BATCH requires CPU_ADAM_ASYNC=false or LARGE_BATCH_CPU_ASYNC=true"
 elif [[ "${TEACHER_FORWARD_OVERLAP}" == true && "${TOKEN_BATCHING_ENABLED}" != true ]] && ((train_batch_size != num_gpus)); then
   die "Teacher forward overlap requires one sequence per GPU (batch size = GPU count); set TEACHER_FORWARD_OVERLAP=false"
 fi
@@ -250,6 +262,7 @@ cmd=("${python_bin}" -m verl.trainer.main_ppo
   actor_rollout_ref.rollout.cpu_dp_owner_rank="${CPU_DP_OWNER_RANK}"
   actor_rollout_ref.rollout.cpu_dp_node_threads="${CPU_DP_NODE_THREADS}"
   actor_rollout_ref.rollout.large_batch="${LARGE_BATCH}"
+  actor_rollout_ref.rollout.large_batch_cpu_async="${LARGE_BATCH_CPU_ASYNC}"
   actor_rollout_ref.rollout.teacher_layer_pipeline="${TEACHER_LAYER_PIPELINE}"
   actor_rollout_ref.rollout.teacher_layer_pipeline_max_mb="${TEACHER_LAYER_PIPELINE_MAX_MB}"
   +actor_rollout_ref.rollout.reward_mode=mt_opd

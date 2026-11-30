@@ -27,7 +27,9 @@ import torch.multiprocessing as mp
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from test_dp_adam import CLIP, LR, SEQ, VOCAB, WD, digest, tiny_model, token_loss_sum  # noqa: E402
+from test_dp_adam import (  # noqa: E402
+    CLIP, LR, SEQ, VOCAB, WD, digest, one_step_reference, tiny_model, token_loss_sum,
+)
 
 
 def mb_batch(rank, update, micro):
@@ -83,36 +85,6 @@ def reference(world, updates, micro, nan_update):
                 model.get_parameter(n).copy_(p)
         history.append({n: p.detach().clone().cpu() for n, p in zip(names, opt_params, strict=True)})
     return history
-
-
-def one_step_reference(before, rank_accumulators, count):
-    """Expected masters after one update from the pipeline's own state and captured grads.
-
-    Ranks summed in rank order (FP32), global norm in FP64, clip, then torch AdamW with the
-    pipeline's previous FP32 masters / moments / step. Returns None for a non-finite norm.
-    """
-    total = {}
-    for acc in rank_accumulators:  # rank order
-        for index, grad in acc.items():
-            total[index] = total[index] + grad if index in total else grad.clone()
-    norm = torch.sqrt(sum((g.double() ** 2).sum() for g in total.values()))
-    if not torch.isfinite(norm):
-        return None
-    scale = min(1.0, CLIP / (float(norm) + 1e-6))
-    expected = {}
-    for index in range(count):
-        state = before[index]
-        if index not in total:
-            expected[index] = state["cpu_master"].clone()
-            continue
-        param = torch.nn.Parameter(state["cpu_master"].clone())
-        opt = torch.optim.AdamW([param], lr=LR, weight_decay=WD, eps=1e-8, foreach=False)
-        opt.state[param] = {"step": torch.tensor(float(state["step"])), "exp_avg": state["exp_avg"].clone(),
-                            "exp_avg_sq": state["exp_avg_sq"].clone()}
-        param.grad = (total[index] * scale).view_as(param)  # ring slices are flat
-        opt.step()
-        expected[index] = param.detach().clone()
-    return expected
 
 
 def worker(rank, world, gpus, init_file, updates, micro, nan_update, ring_slots, out_queue):

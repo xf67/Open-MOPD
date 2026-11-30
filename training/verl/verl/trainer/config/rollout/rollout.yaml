@@ -58,10 +58,14 @@ cpu_dp_node_threads: null
 # CPU threads for the optimizer and BF16/FP32 staging.
 cpu_optimizer_threads: 8
 
-# Large-batch mode (requires cpu_adam_async=false): several scoring micro-batches per
+# Large-batch mode (synchronous by default; see large_batch_cpu_async below): several scoring micro-batches per
 # step, several training micro-batches per mini-batch (FP32 host gradient accumulation)
 # and one synchronous optimizer update per mini-batch.
 large_batch: false
+# Opt-in DP1 async accumulation: one optimizer update per rollout batch, only_stu.
+# Requires cpu_dp=true, large_batch=true, cpu_adam_async=true and the student/teacher pipeline.
+# Keeps one additional BF16 student copy on CPU for consistent old-policy scoring.
+large_batch_cpu_async: false
 # Scoring micro-batch budget in padded positions (n_seqs x longest compacted sequence).
 scoring_token_budget: 24576
 # Training micro-batch budget in real prompt+response tokens.

@@ -315,8 +315,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # build device mesh for FSDP
         world_size = torch.distributed.get_world_size()
-        self._cpu_dp = bool(self.config.rollout.get("cpu_dp", False)) and world_size > 1
-        if self._cpu_dp != (cpu_dp.enabled() and world_size > 1):
+        self._cpu_dp = bool(self.config.rollout.get("cpu_dp", False))
+        if self._cpu_dp != cpu_dp.enabled():
             raise ValueError("rollout.cpu_dp must match the driver's OPENMOPD_CPU_DP environment")
         if self._cpu_dp:
             node = cpu_dp.bind_numa()
@@ -362,6 +362,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         from verl.workers.config.rollout import validate_cpu_adam_config
 
         validate_cpu_adam_config(self.config.rollout)
+        if self.config.rollout.get("large_batch_cpu_async", False) and world_size != 1:
+            raise ValueError("large_batch_cpu_async currently supports DP1 only")
         self._share_rollout_weights = bool(self.config.rollout.get("share_weights", False))
         if self._share_rollout_weights:
             self._configure_shared_rollout_weights(world_size)
@@ -457,8 +459,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return self._uses_cpu_adam() and self.config.rollout.get("cpu_adam_async") is False
 
     def _large_batch(self):
-        """Several scoring micro-batches, accumulation micro-batches and synchronous updates per step."""
-        return bool(self.config.rollout.get("large_batch", False)) and self._synchronous_cpu_adam()
+        """Token-budget scoring and gradient accumulation; updates may be sync or DP1 async."""
+        return bool(self.config.rollout.get("large_batch", False))
 
     def _assert_published_policy(self, data=None):
         optimizer = self.actor_optimizer
@@ -837,6 +839,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                         owner_rank=self.config.rollout.get("cpu_dp_owner_rank", 0),
                         node_threads=self.config.rollout.get("cpu_dp_node_threads", None),
                         accumulate=self._large_batch(),
+                        async_accumulation=self.config.rollout.get("large_batch_cpu_async", False),
                         ring_slots=self.config.rollout.get("accum_ring_slots", 4),
                     )
                 else:
@@ -1371,6 +1374,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if len(data) % mini != 0:
                 raise ValueError(f"large_batch: rank batch {len(data)} is not a multiple of mini-batch {mini}")
             expected_updates = len(data) // mini * self.config.actor.ppo_epochs
+            if self.config.rollout.get("large_batch_cpu_async", False):
+                if expected_updates != 1:
+                    raise ValueError("large_batch_cpu_async requires exactly one optimizer update per rollout")
+                version = self._assert_published_policy()
+                if (data.meta_info.get("rollout_policy_version") != data.meta_info.get("scoring_policy_version")
+                        or data.meta_info.get("learner_policy_version") != version
+                        or version - data.meta_info.get("scoring_policy_version", -2) not in (0, 1)):
+                    raise RuntimeError("async large-batch policy versions are inconsistent")
             data.meta_info["train_token_budget"] = self.config.rollout.get("train_token_budget", 24576)
         replica_checksum = None
         check_every = int(os.environ.get("OPENMOPD_CPU_DP_CHECK_EVERY", "0"))
@@ -1416,6 +1427,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     data.meta_info["learner_policy_version"] - data.meta_info["scoring_policy_version"]
                 )
                 metrics["pipeline/learner_version"] = self.actor_optimizer.version
+            if self.config.rollout.get("large_batch_cpu_async", False):
+                metrics.update({
+                    "pipeline/updates_per_step": 1.0,
+                    "pipeline/rollout_version": data.meta_info["rollout_policy_version"],
+                    "pipeline/scoring_version": data.meta_info["scoring_policy_version"],
+                    "pipeline/published_version": self.actor_optimizer.version,
+                    "pipeline/update_pending": float(self.actor_optimizer.pending is not None),
+                    "pipeline/optimizer_metrics_version": self.actor_optimizer.version,
+                })
             if sync_version is not None:
                 published = self._assert_published_policy()
                 if published != sync_version + expected_updates:
@@ -1485,6 +1505,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         prompts.meta_info.update(meta_info)
 
         rollout_version = self._assert_published_policy() if self._synchronous_cpu_adam() else None
+        if self.config.rollout.get("large_batch_cpu_async", False):
+            rollout_version = self.actor_optimizer.version
         if prompts.meta_info.get("pipeline_token_batch", False) and rollout_version is None:
             if not self.config.rollout.get("student_teacher_pipeline", False):
                 raise ValueError("rollout token batching requires the student/teacher pipeline")
@@ -1779,9 +1801,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         parts = {key: [] for key in keys}
         routed_cycles = []
         version = self.actor_optimizer.version
+        large_async = self.config.rollout.get("large_batch_cpu_async", False)
+        pending = self.actor_optimizer.pending is not None or self.actor_optimizer.future is not None
+        expected_version = version + int(large_async and pending)
         timing = {"cycles": 0, "padded_positions": 0, "real_tokens": 0}
         scoring_start = time.perf_counter()
-        for rows in groups:
+        for group_index, rows in enumerate(groups):
             first, last = rows[0], rows[-1] + 1
             keep_prompt = max(prompt_lengths[r] for r in rows)
             keep_response = max(response_lengths[r] for r in rows)
@@ -1795,7 +1820,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 non_tensors={k: v[first:last] for k, v in data.non_tensor_batch.items()},
                 meta_info=meta,
             )
-            output = self._score_cycle(sub, extra_overlap_masks=top_p)
+            output = self._score_cycle(
+                sub, extra_overlap_masks=top_p,
+                publish_student=not large_async or group_index == len(groups) - 1,
+            )
             if output.meta_info["scoring_policy_version"] != version:
                 raise RuntimeError("scoring micro-batches used different policy versions")
             routed_cycles.append(output.meta_info.get("mt_teacher_routed", False))
@@ -1812,8 +1840,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             timing["cycles"] += 1
             timing["padded_positions"] += len(rows) * (keep_prompt + keep_response)
             timing["real_tokens"] += sum(prompt_lengths[r] + response_lengths[r] for r in rows)
-        if self.actor_optimizer.version != version:
-            raise RuntimeError("large_batch scoring changed the policy version")
+        if self.actor_optimizer.version != expected_version:
+            raise RuntimeError("large_batch scoring published an unexpected policy version")
         torch.cuda.synchronize()
         # This rank's own scoring time and workload (same units as trainer._balance_batch) feed
         # the speed-aware partition (rollout.speed_balance).
@@ -1823,7 +1851,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         seqlens = np.asarray(prompt_lengths, dtype=np.float64) + np.asarray(response_lengths, dtype=np.float64)
         scoring_workload = float(calculate_workload(seqlens).sum())
         check_metrics = {}
-        if os.environ.get("OPENMOPD_SCORING_CHECK", "0") == "1" and len(groups) > 1:
+        if os.environ.get("OPENMOPD_SCORING_CHECK", "0") == "1" and len(groups) > 1 and not large_async:
             # Test 4: the same rank batch scored in ONE cycle (compacted to the batch maxima)
             # must agree with the micro-batch loop within BF16 tolerance; widths must match.
             keep_prompt, keep_response = max(prompt_lengths), max(response_lengths)
@@ -1863,7 +1891,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 "temperature": self.config.rollout.temperature,
                 "opd_pipeline": True,
                 "scoring_policy_version": version,
-                "learner_policy_version": version,
+                "learner_policy_version": expected_version,
                 "mt_teacher_routed": all(routed_cycles),
                 # Per-rank values: DataProto.concat collects "metrics" into lists (the driver pops them).
                 "metrics": {
@@ -2663,7 +2691,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
         world_size = torch.distributed.get_world_size()
         from torch.distributed.device_mesh import init_device_mesh
 
-        self._cpu_dp = cpu_dp.enabled() and world_size > 1
+        self._cpu_dp = cpu_dp.enabled()
         fsdp_size = self.config.model.fsdp_config.fsdp_size
         self.device_mesh = create_device_mesh(world_size=world_size, fsdp_size=fsdp_size)
 
