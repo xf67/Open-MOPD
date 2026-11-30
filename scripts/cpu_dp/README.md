@@ -384,3 +384,38 @@ The CPU checks cover configuration, launcher gates, publication timing across sc
 micro-batches, mixed-version rejection and synchronous compatibility. The tiny-model
 GPU test compares CPUAdam with an FP32 AdamW reference, verifies exact old-policy scoring
 across teacher schedules, skips non-finite updates, and exercises final flush/checkpoint reload.
+
+## Fixed-token benchmark workload
+
+For throughput comparisons, synchronous vLLM can generate exactly N tokens per sampled
+training response. This works with regular and balanced rollout, including DP1 async CPUAdam.
+It is disabled by default and changes the workload; do not use it for ordinary quality runs.
+
+```bash
+OPENMOPD_FIXED_RESPONSE_TOKENS=1024 OPENMOPD_FIXED_BLOCKED_IDS=128004,128012 \
+bash r2.sh --dry-run data.max_response_length=1024
+```
+
+Remove `--dry-run` to run. The launcher maps these variables to the regular Hydra fields
+`actor_rollout_ref.rollout.fixed_response_tokens` (default `0`) and
+`actor_rollout_ref.rollout.fixed_blocked_token_ids` (default `[]`). The optional ID list is
+model-specific; omit it when no extra terminators need suppression. EOS and padding IDs
+are automatically included, as are configured stop-token IDs.
+
+Only sampled training requests are changed: `min_tokens=max_tokens=N`, EOS termination
+is ignored, stop strings are cleared, and terminator IDs are suppressed through vLLM's
+minimum-token mechanism. This overrides per-domain/per-prompt response budgets.
+Validation, greedy requests and the shared base SamplingParams retain their normal behavior.
+The response tensor is still padded to `response_length`; its attention mask marks exactly
+N generated tokens, not the first EOS position. Returned lengths are checked, so an aborted
+or truncated request cannot silently count as a completed fixed workload.
+
+N must fit `response_length`, and each prompt plus N must fit the model context.
+Async vLLM and other rollout backends reject this opt-in setting. There is no benchmark
+hook that depends on environment variables inside Ray workers: use the launcher or Hydra.
+
+CPU integration check, using real SamplingParams and a fake inference engine:
+
+```bash
+PYTHONPATH=training/verl CUDA_VISIBLE_DEVICES='' python training/verl/tests/workers/test_fixed_response.py
+```

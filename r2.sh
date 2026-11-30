@@ -31,6 +31,8 @@ while (($# > 0)); do
             printf '  CPU_DP_OWNER_RANK=0, CPU_DP_NODE_THREADS=<cpu_optimizer_threads>; the GPU budget is per GPU.\n'
             printf 'DP1 async accumulation: CPU_DP=true LARGE_BATCH=true LARGE_BATCH_CPU_ASYNC=true CPU_ADAM_ASYNC=true.\n'
             printf '  Requires one GPU, only_stu, one optimizer update per rollout; keeps a BF16 CPU scoring snapshot.\n'
+            printf 'Fixed-token benchmark: OPENMOPD_FIXED_RESPONSE_TOKENS=0 (off), OPENMOPD_FIXED_BLOCKED_IDS=ID,ID.\n'
+            printf '  Sampled training only; fixed length must fit response_length and model context. Validation is unchanged.\n'
             exit 0 ;;
         --) shift; break ;;
         -*) die "Unknown option: $1" ;;
@@ -116,6 +118,8 @@ CPU_DP_NODE_THREADS="${CPU_DP_NODE_THREADS:-null}"
 LARGE_BATCH="${LARGE_BATCH:-false}"
 LARGE_BATCH_CPU_ASYNC="${LARGE_BATCH_CPU_ASYNC:-false}"
 LOG_PROB_TOP_K="${LOG_PROB_TOP_K:-256}"
+FIXED_RESPONSE_TOKENS="${OPENMOPD_FIXED_RESPONSE_TOKENS:-0}"
+FIXED_BLOCKED_TOKEN_IDS="${OPENMOPD_FIXED_BLOCKED_IDS:-}"
 # Keep rollout chunks fixed; merge actual prompt+response tokens before scoring/training.
 # Token batching is single-GPU only.
 token_batching_default=false
@@ -196,6 +200,9 @@ fi
 [[ "${num_steps}" == null || "${num_steps}" =~ ^[1-9][0-9]*$ ]] || \
     die "OPENMOPD_NUM_STEPS must be a positive integer"
 
+[[ "${FIXED_RESPONSE_TOKENS}" =~ ^(0|[1-9][0-9]*)$ ]] || die "OPENMOPD_FIXED_RESPONSE_TOKENS must be a nonnegative integer"
+[[ -z "${FIXED_BLOCKED_TOKEN_IDS}" || "${FIXED_BLOCKED_TOKEN_IDS}" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "OPENMOPD_FIXED_BLOCKED_IDS must be comma-separated nonnegative token IDs"
+
 python_bin="$(resolve_executable "${python_bin}")"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
@@ -263,6 +270,8 @@ cmd=("${python_bin}" -m verl.trainer.main_ppo
   actor_rollout_ref.rollout.cpu_dp_node_threads="${CPU_DP_NODE_THREADS}"
   actor_rollout_ref.rollout.large_batch="${LARGE_BATCH}"
   actor_rollout_ref.rollout.large_batch_cpu_async="${LARGE_BATCH_CPU_ASYNC}"
+  actor_rollout_ref.rollout.fixed_response_tokens="${FIXED_RESPONSE_TOKENS}"
+  "actor_rollout_ref.rollout.fixed_blocked_token_ids=[${FIXED_BLOCKED_TOKEN_IDS}]"
   actor_rollout_ref.rollout.teacher_layer_pipeline="${TEACHER_LAYER_PIPELINE}"
   actor_rollout_ref.rollout.teacher_layer_pipeline_max_mb="${TEACHER_LAYER_PIPELINE_MAX_MB}"
   +actor_rollout_ref.rollout.reward_mode=mt_opd

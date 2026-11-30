@@ -113,6 +113,12 @@ prompt_length: ${oc.select:data.max_prompt_length,512}
 # same as data.max_response_length if it exists
 response_length: ${oc.select:data.max_response_length,512}
 
+# Benchmark only, sampled training on synchronous vLLM; 0 leaves generation unchanged.
+# Must be <= response_length. Overrides domain budgets; validation remains unchanged.
+fixed_response_tokens: 0
+# Extra token IDs suppressed throughout the fixed-length response (e.g. special terminators).
+fixed_blocked_token_ids: []
+
 # for vllm rollout
 # Rollout model parameters type. Align with actor model's FSDP/Megatron type.
 dtype: bfloat16

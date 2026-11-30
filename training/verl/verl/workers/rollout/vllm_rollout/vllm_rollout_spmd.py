@@ -72,6 +72,7 @@ except ModuleNotFoundError:
 from packaging import version as vs
 
 from verl import DataProto
+from verl.utils.fixed_response import fixed_sampling_params, fixed_training_length, validate_fixed_response_config
 from verl.third_party.vllm import VLLM_SLEEP_LEVEL, get_version
 from verl.third_party.vllm.transformers_compile import isolate_transformers_compile
 from verl.utils.device import is_npu_available
@@ -401,6 +402,7 @@ class vLLMRollout(BaseRollout):
         actor_parameters: dict[str, torch.nn.Parameter] | None = None,
         allow_actor_weight_rebind: bool = True,
     ):
+        validate_fixed_response_config(config)
         super().__init__(config, model_config, device_mesh)
         self._shared_weight_bindings: list[SharedWeightBinding] | None = None
         self._allow_actor_weight_rebind = allow_actor_weight_rebind
@@ -656,8 +658,8 @@ class vLLMRollout(BaseRollout):
         # Every rank calls generate_sequences the same number of times in the same order
         # (training steps and validation), so a local counter names the call consistently.
         self._balanced_calls += 1
-        base = self.sampling_params
         per_prompt = sampling_params if isinstance(sampling_params, list) else None
+        base = (per_prompt[0] if per_prompt else self.sampling_params) if isinstance(sampling_params, list) else sampling_params
         max_tokens = [p.max_tokens for p in per_prompt] if per_prompt else [base.max_tokens] * len(vllm_inputs)
 
         def make_params(limit: int):
@@ -751,6 +753,11 @@ class vLLMRollout(BaseRollout):
 
         do_sample = prompts.meta_info.get("do_sample", True)
         is_validate = prompts.meta_info.get("validate", False)
+        fixed_length = fixed_training_length(self.config, do_sample, is_validate)
+        if fixed_length:
+            context_limit = self.config.max_model_len or (self.config.prompt_length + self.config.response_length)
+            if any(len(item["prompt_token_ids"]) + fixed_length > context_limit for item in vllm_inputs):
+                raise ValueError("fixed response plus prompt exceeds max_model_len")
         if not do_sample:
             kwargs = {
                 "best_of": 1,
@@ -813,6 +820,13 @@ class vLLMRollout(BaseRollout):
                     params = self.sampling_params.clone()
                     params.max_tokens = limit
                     sampling_params.append(params)
+            if fixed_length:
+                blocked = list(self.config.fixed_blocked_token_ids)
+                if self.pad_token_id is not None:
+                    blocked.append(self.pad_token_id)
+                if eos_token_id is not None:
+                    blocked.extend(eos_token_id if isinstance(eos_token_id, (list, tuple)) else [eos_token_id])
+                sampling_params = fixed_sampling_params(sampling_params, fixed_length, blocked)
             if self._use_balanced_rollout(lora_requests, non_tensor_batch):
                 outputs = self._balanced_generate(vllm_inputs, sampling_params)
             else:
@@ -831,6 +845,10 @@ class vLLMRollout(BaseRollout):
             for output in outputs:
                 for sample_id in range(len(output.outputs)):
                     response_ids = output.outputs[sample_id].token_ids
+                    if fixed_length and len(response_ids) != fixed_length:
+                        raise RuntimeError(
+                            f"fixed-response benchmark expected {fixed_length} tokens, got {len(response_ids)}"
+                        )
                     response.append(response_ids)
                     if self.config.calculate_log_probs:
                         curr_log_prob = []
@@ -861,9 +879,14 @@ class vLLMRollout(BaseRollout):
         # position_ids:   [0,0,0,0,0,1,2,3, | 4,5,6,7,8,9,10,11]
         response_position_ids = position_ids[..., -1:] + delta_position_id
         position_ids = torch.cat([position_ids, response_position_ids], dim=-1)
-        response_attention_mask = get_response_mask(
-            response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype
-        )
+        if fixed_length:
+            # Benchmark token counts follow generated length, not EOS content or padding IDs.
+            response_attention_mask = (torch.arange(response_length, device=response.device) < fixed_length)
+            response_attention_mask = response_attention_mask.expand_as(response).to(attention_mask.dtype)
+        else:
+            response_attention_mask = get_response_mask(
+                response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype
+            )
         attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
 
         # all the tp ranks should contain the same data here. data in all ranks are valid

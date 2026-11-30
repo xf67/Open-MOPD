@@ -116,6 +116,9 @@ class RolloutConfig(BaseConfig):
 
     prompt_length: int = 512
     response_length: int = 512
+    # Benchmark only: sampled training responses, 0 disables.
+    fixed_response_tokens: int = 0
+    fixed_blocked_token_ids: list[int] = field(default_factory=list)
 
     dtype: str = "bfloat16"
     gpu_memory_utilization: float = 0.5
@@ -278,6 +281,9 @@ class RolloutConfig(BaseConfig):
     def __post_init__(self):
         """Validate the rollout config"""
         validate_cpu_adam_config(self)
+        from verl.utils.fixed_response import validate_fixed_response_config
+
+        validate_fixed_response_config(self)
         if self.expert_parallel_size > 1:
             assert self.expert_parallel_size == (self.tensor_model_parallel_size * self.data_parallel_size), (
                 "expert_parallel_size must be equal to tensor_model_parallel_size * data_parallel_size"
