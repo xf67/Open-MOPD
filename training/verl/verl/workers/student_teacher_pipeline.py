@@ -85,6 +85,20 @@ class StudentTeacherPipeline(TeacherLayerPipeline):
             slot.ready = None
         self._stage(self.schedule[0], "", self.teacher_root_last_use)
 
+    @torch.no_grad()
+    def begin_teacher_only(self, schedule):
+        """Release idle student slots without a scoring forward (synchronous RKL).
+
+        Call only between complete backwards, with no live student graph. CUDA
+        last-use fences protect the previous backward before teacher copies.
+        """
+        if self.optimizer.pending is not None or self.optimizer.future is not None:
+            raise RuntimeError("teacher-only staging requires a published student update")
+        self.begin_student(schedule)
+        for name in self.slots:
+            self._student_release(name, None, None, None)
+        self.finish_student()
+
     def prefetch_first(self):
         # Decoder copies are submitted by student post-hooks, never before last use.
         if not self.scoring:

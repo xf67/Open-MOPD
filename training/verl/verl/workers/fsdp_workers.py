@@ -1349,6 +1349,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update")
     @memory_stage("update_actor")
     @memory_phase("update")
+    def update_rkl(self, data: DataProto):
+        from verl.workers.rkl_training import update_rkl
+
+        if not self._is_actor or self.config.rollout.get("training_objective") != "rkl":
+            raise ValueError("update_rkl requires an actor configured for full RKL")
+        with self.ulysses_sharding_manager:
+            metrics = update_rkl(self, data)
+        return DataProto(meta_info={"metrics": metrics})
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    @DistProfiler.annotate(color="red", role="actor_update")
+    @memory_stage("update_actor")
+    @memory_phase("update")
     def update_actor(self, data: DataProto):
         assert self._is_actor
         sync_version = None

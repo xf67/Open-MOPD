@@ -58,6 +58,12 @@ cpu_dp_node_threads: null
 # CPU threads for the optimizer and BF16/FP32 staging.
 cpu_optimizer_threads: 8
 
+# Direct full-vocabulary KL(student || teacher); top-k OPD remains the default.
+training_objective: topk_opd
+rkl_chunk_size: 256
+# Optimization 4 is opt-in, including for RKL.
+rkl_response_only: false
+
 # Large-batch mode (synchronous by default; see large_batch_cpu_async below): several scoring micro-batches per
 # step, several training micro-batches per mini-batch (FP32 host gradient accumulation)
 # and one synchronous optimizer update per mini-batch.

@@ -224,6 +224,10 @@ class RolloutConfig(BaseConfig):
     cpu_dp_node_threads: Optional[int] = None
     cpu_optimizer_threads: int = 8
     pipeline_gradient_offload: bool = True
+    # Direct full-vocabulary RKL, independent of the legacy OPD surrogate.
+    training_objective: str = "topk_opd"
+    rkl_chunk_size: int = 256
+    rkl_response_only: bool = False
     # Large-batch mode (synchronous by default; opt-in async below): several scoring micro-batches
     # per step, several training micro-batches per mini-batch (gradients accumulated
     # in FP32 on the host) and one synchronous optimizer update per mini-batch.

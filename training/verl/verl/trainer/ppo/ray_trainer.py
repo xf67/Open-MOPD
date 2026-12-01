@@ -764,6 +764,10 @@ class RayPPOTrainer:
         # Large-batch mode (cpu_dp): several scoring micro-batches, accumulation micro-batches and
         # synchronous updates per step; additionally supports top_p_intersec.
         self.large_batch = bool(self.config.actor_rollout_ref.rollout.get("large_batch", False))
+        objective = self.config.actor_rollout_ref.rollout.get("training_objective", "topk_opd")
+        if objective not in ("topk_opd", "rkl"):
+            raise ValueError(f"Unknown training objective: {objective}")
+        self.full_vocab_rkl = objective == "rkl"
         # Balanced 4-GPU mode: work-shared rollout (verl.utils.balanced_rollout) and speed-aware
         # balance_batch partitions (verl.utils.speed_balance). Both only move work between ranks.
         _rollout_cfg = self.config.actor_rollout_ref.rollout
@@ -957,6 +961,15 @@ class RayPPOTrainer:
             self.kl_ctrl_in_reward = core_algos.get_kl_controller(self.config.algorithm.kl_ctrl)
 
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
+        if self.full_vocab_rkl:
+            from verl.workers.rkl_training import validate_trainer
+
+            validate_trainer(self)
+            if self.train_dataloader is not None and isinstance(
+                self.train_dataloader.sampler, AbstractCurriculumSampler
+            ):
+                raise ValueError("RKL does not provide reward metrics to curriculum samplers")
+
 
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler: Optional[Sampler]):
         """
@@ -2302,1680 +2315,1690 @@ class RayPPOTrainer:
                     # compute global_valid tokens
                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
-                    with marked_timer("reward", timing_raw, color="yellow"):
-                        # compute reward model score
-                        if self.use_rm and "rm_scores" not in batch.batch.keys():
-                            # Get Top-K parameters from config
-                            top_k = self.config.actor_rollout_ref.rollout.get("log_prob_top_k", 0)
-                            strategy = self.config.actor_rollout_ref.rollout.get("top_k_strategy", "only_stu")
-                            kl_estimator = self.config.actor_rollout_ref.rollout.get("kl_estimator", "k1")
-                            reward_weight_mode = self.config.actor_rollout_ref.rollout.get("reward_weight_mode", "student_p")
-                            reward_mode = self.reward_mode
-                            if reward_mode in {"delta_opd", "mt_opd"} and top_k <= 0:
-                                raise ValueError(f"reward_mode={reward_mode} requires actor_rollout_ref.rollout.log_prob_top_k > 0")
+                    if self.full_vocab_rkl:
+                        # Direct teacher KL, without top-k rewards, advantages or PPO clipping.
+                        batch.meta_info["mt_teacher_domains"] = list(self.mt_teacher_domains)
+                        with marked_timer("update_actor", timing_raw, color="red"):
+                            actor_output = self.actor_rollout_wg.update_rkl(batch.select(
+                                batch_keys=["input_ids", "attention_mask", "position_ids", "responses", "response_mask"],
+                                non_tensor_batch_keys=["domain"],
+                            ))
+                        metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
+                    else:
+                        with marked_timer("reward", timing_raw, color="yellow"):
+                            # compute reward model score
+                            if self.use_rm and "rm_scores" not in batch.batch.keys():
+                                # Get Top-K parameters from config
+                                top_k = self.config.actor_rollout_ref.rollout.get("log_prob_top_k", 0)
+                                strategy = self.config.actor_rollout_ref.rollout.get("top_k_strategy", "only_stu")
+                                kl_estimator = self.config.actor_rollout_ref.rollout.get("kl_estimator", "k1")
+                                reward_weight_mode = self.config.actor_rollout_ref.rollout.get("reward_weight_mode", "student_p")
+                                reward_mode = self.reward_mode
+                                if reward_mode in {"delta_opd", "mt_opd"} and top_k <= 0:
+                                    raise ValueError(f"reward_mode={reward_mode} requires actor_rollout_ref.rollout.log_prob_top_k > 0")
 
-                            # pass global_steps and is_plot config to rm_wg
-                            batch.meta_info["global_steps"] = self.global_steps
-                            batch.meta_info["is_plot"] = self.config.trainer.get("is_plot", False)
-                            teacher_temperature = self.config.actor_rollout_ref.rollout.get("teacher_temperature", 1.0)
+                                # pass global_steps and is_plot config to rm_wg
+                                batch.meta_info["global_steps"] = self.global_steps
+                                batch.meta_info["is_plot"] = self.config.trainer.get("is_plot", False)
+                                teacher_temperature = self.config.actor_rollout_ref.rollout.get("teacher_temperature", 1.0)
 
-                            batch.meta_info["log_prob_top_k"] = top_k
-                            batch.meta_info["top_k_strategy"] = strategy
-                            batch.meta_info["kl_estimator"] = kl_estimator
-                            batch.meta_info["reward_weight_mode"] = reward_weight_mode
-                            batch.meta_info["teacher_temperature"] = teacher_temperature
-                            batch.meta_info["reward_mode"] = reward_mode
-                            if reward_mode == "mt_opd":
-                                from verl.workers.routed_teacher_scoring import ROUTABLE_STRATEGIES, teacher_row_groups
+                                batch.meta_info["log_prob_top_k"] = top_k
+                                batch.meta_info["top_k_strategy"] = strategy
+                                batch.meta_info["kl_estimator"] = kl_estimator
+                                batch.meta_info["reward_weight_mode"] = reward_weight_mode
+                                batch.meta_info["teacher_temperature"] = teacher_temperature
+                                batch.meta_info["reward_mode"] = reward_mode
+                                if reward_mode == "mt_opd":
+                                    from verl.workers.routed_teacher_scoring import ROUTABLE_STRATEGIES, teacher_row_groups
 
-                                # Unknown domains retain the existing dense uniform fallback.
-                                batch.meta_info["mt_teacher_domains"] = list(self.mt_teacher_domains)
-                                batch.meta_info["mt_route_before_forward"] = bool(
-                                    OmegaConf.select(self.config, "mt_opd.route_before_forward", default=True)
-                                    and self.mt_domain_weighting == "domain_routing"
-                                    and self.mt_conflict_policy == "none"
-                                    and strategy in ROUTABLE_STRATEGIES
-                                    and teacher_row_groups(
-                                        batch.non_tensor_batch.get("domain"), self.mt_teacher_domains
-                                    ) is not None
-                                )
-                            batch.meta_info["top_p_intersec_p"] = self.config.actor_rollout_ref.rollout.get("top_p_intersec_p", 0.99)
+                                    # Unknown domains retain the existing dense uniform fallback.
+                                    batch.meta_info["mt_teacher_domains"] = list(self.mt_teacher_domains)
+                                    batch.meta_info["mt_route_before_forward"] = bool(
+                                        OmegaConf.select(self.config, "mt_opd.route_before_forward", default=True)
+                                        and self.mt_domain_weighting == "domain_routing"
+                                        and self.mt_conflict_policy == "none"
+                                        and strategy in ROUTABLE_STRATEGIES
+                                        and teacher_row_groups(
+                                            batch.non_tensor_batch.get("domain"), self.mt_teacher_domains
+                                        ) is not None
+                                    )
+                                batch.meta_info["top_p_intersec_p"] = self.config.actor_rollout_ref.rollout.get("top_p_intersec_p", 0.99)
                             
-                            scoring_timer = "compute_log_prob_and_teacher" if self.teacher_forward_overlap else "compute_log_prob"
-                            with marked_timer(scoring_timer, timing_raw, color="blue"):
-                                if self.teacher_forward_overlap:
-                                    scoring_output = self.actor_rollout_wg.compute_log_prob_and_teacher(batch)
-                                else:
-                                    scoring_output = self.actor_rollout_wg.compute_log_prob(batch)
-                                scoring_rank_metrics = scoring_output.meta_info.pop("metrics", None)
-                                if scoring_rank_metrics and self.speed_balance:
-                                    self._update_rank_speed(scoring_rank_metrics, metrics)
-                                if scoring_rank_metrics:
-                                    for _k, _v in scoring_rank_metrics.items():
-                                        _v = _v if isinstance(_v, list) else [_v]
-                                        metrics[f"{_k}_max"] = float(max(_v))
-                                        metrics[f"{_k}_sum"] = float(sum(_v))
-                                batch = batch.union(scoring_output)
+                                scoring_timer = "compute_log_prob_and_teacher" if self.teacher_forward_overlap else "compute_log_prob"
+                                with marked_timer(scoring_timer, timing_raw, color="blue"):
+                                    if self.teacher_forward_overlap:
+                                        scoring_output = self.actor_rollout_wg.compute_log_prob_and_teacher(batch)
+                                    else:
+                                        scoring_output = self.actor_rollout_wg.compute_log_prob(batch)
+                                    scoring_rank_metrics = scoring_output.meta_info.pop("metrics", None)
+                                    if scoring_rank_metrics and self.speed_balance:
+                                        self._update_rank_speed(scoring_rank_metrics, metrics)
+                                    if scoring_rank_metrics:
+                                        for _k, _v in scoring_rank_metrics.items():
+                                            _v = _v if isinstance(_v, list) else [_v]
+                                            metrics[f"{_k}_max"] = float(max(_v))
+                                            metrics[f"{_k}_sum"] = float(sum(_v))
+                                    batch = batch.union(scoring_output)
 
-                            if not self.teacher_forward_overlap:
-                                with marked_timer("compute_rm_score", timing_raw, color="magenta"):
-                                    teacher_data = self.rm_wg.compute_rm_score(batch)
-                                    batch = batch.union(teacher_data)
+                                if not self.teacher_forward_overlap:
+                                    with marked_timer("compute_rm_score", timing_raw, color="magenta"):
+                                        teacher_data = self.rm_wg.compute_rm_score(batch)
+                                        batch = batch.union(teacher_data)
 
-                            if reward_mode in ("delta_opd", "exopd"):
-                                if self.teacher_ref_rm_wg is None:
-                                    raise ValueError(f"reward_mode={reward_mode} requires teacher_ref_rm_wg")
-                                if reward_mode == "exopd":
-                                    # The standard OPD reward does NOT exist yet: for
-                                    # top_k > 0 compute_rm_score deliberately returns
-                                    # rm_scores=None and defers reward computation to the
-                                    # `elif top_k > 0` branch below, which this branch
-                                    # never reaches. So compute it here and stash it under
-                                    # opd_rm_scores -- union() asserts equality on
-                                    # duplicate keys, so the standard and extrapolated
-                                    # rewards cannot both be unioned as "rm_scores".
-                                    batch.meta_info["exopd_lambda"] = self.exopd_lambda
-                                    with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
-                                        opd_output = self.actor_rollout_wg.compute_distillation_reward(batch)
-                                    if "rm_scores" not in opd_output.batch.keys():
+                                if reward_mode in ("delta_opd", "exopd"):
+                                    if self.teacher_ref_rm_wg is None:
+                                        raise ValueError(f"reward_mode={reward_mode} requires teacher_ref_rm_wg")
+                                    if reward_mode == "exopd":
+                                        # The standard OPD reward does NOT exist yet: for
+                                        # top_k > 0 compute_rm_score deliberately returns
+                                        # rm_scores=None and defers reward computation to the
+                                        # `elif top_k > 0` branch below, which this branch
+                                        # never reaches. So compute it here and stash it under
+                                        # opd_rm_scores -- union() asserts equality on
+                                        # duplicate keys, so the standard and extrapolated
+                                        # rewards cannot both be unioned as "rm_scores".
+                                        batch.meta_info["exopd_lambda"] = self.exopd_lambda
+                                        with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
+                                            opd_output = self.actor_rollout_wg.compute_distillation_reward(batch)
+                                        if "rm_scores" not in opd_output.batch.keys():
+                                            raise ValueError(
+                                                "reward_mode=exopd expects compute_distillation_reward "
+                                                "to return the standard OPD reward as 'rm_scores'"
+                                            )
+                                        opd_tensors = {
+                                            k: v for k, v in opd_output.batch.items() if k != "rm_scores"
+                                        }
+                                        opd_tensors["opd_rm_scores"] = opd_output.batch["rm_scores"]
+                                        batch = batch.union(DataProto.from_dict(tensors=opd_tensors))
+                                    with marked_timer("compute_teacher_ref_rm_score", timing_raw, color="magenta"):
+                                        teacher_ref_raw = self.teacher_ref_rm_wg.compute_rm_score(batch)
+                                    if "teacher_on_student_log_probs" not in teacher_ref_raw.batch.keys():
                                         raise ValueError(
-                                            "reward_mode=exopd expects compute_distillation_reward "
-                                            "to return the standard OPD reward as 'rm_scores'"
+                                            "teacher_ref_rm_wg.compute_rm_score must return teacher_on_student_log_probs"
                                         )
-                                    opd_tensors = {
-                                        k: v for k, v in opd_output.batch.items() if k != "rm_scores"
-                                    }
-                                    opd_tensors["opd_rm_scores"] = opd_output.batch["rm_scores"]
-                                    batch = batch.union(DataProto.from_dict(tensors=opd_tensors))
-                                with marked_timer("compute_teacher_ref_rm_score", timing_raw, color="magenta"):
-                                    teacher_ref_raw = self.teacher_ref_rm_wg.compute_rm_score(batch)
-                                if "teacher_on_student_log_probs" not in teacher_ref_raw.batch.keys():
-                                    raise ValueError(
-                                        "teacher_ref_rm_wg.compute_rm_score must return teacher_on_student_log_probs"
-                                    )
-                                teacher_ref_tensors = {
-                                    "teacher_ref_on_student_log_probs": teacher_ref_raw.batch[
-                                        "teacher_on_student_log_probs"
-                                    ],
-                                }
-                                if "teacher_entropy" in teacher_ref_raw.batch.keys():
-                                    teacher_ref_tensors["teacher_ref_entropy"] = teacher_ref_raw.batch["teacher_entropy"]
-                                if "overlap_mask" in teacher_ref_raw.batch.keys():
-                                    teacher_ref_tensors["teacher_ref_overlap_mask"] = teacher_ref_raw.batch[
-                                        "overlap_mask"
-                                    ]
-                                batch = batch.union(DataProto.from_dict(tensors=teacher_ref_tensors))
-
-                                if reward_mode == "exopd":
-                                    with marked_timer("compute_exopd_reward", timing_raw, color="orange"):
-                                        delta_output = self.actor_rollout_wg.compute_exopd_reward(batch)
-                                        batch = batch.union(delta_output)
-                                    metrics["exopd/lambda"] = self.exopd_lambda
-                                    _rm = batch.batch["response_mask"]
-                                    metrics["exopd/opd_reward_mean"] = masked_mean(
-                                        batch.batch["opd_rm_scores"].mean(dim=-1)
-                                        if batch.batch["opd_rm_scores"].dim() == 3
-                                        else batch.batch["opd_rm_scores"], _rm
-                                    ).detach().item()
-                                    metrics["exopd/delta_reward_mean"] = masked_mean(
-                                        batch.batch["exopd_delta_rm_scores"].mean(dim=-1)
-                                        if batch.batch["exopd_delta_rm_scores"].dim() == 3
-                                        else batch.batch["exopd_delta_rm_scores"], _rm
-                                    ).detach().item()
-                                else:
-                                    with marked_timer("compute_delta_opd_reward", timing_raw, color="orange"):
-                                        delta_output = self.actor_rollout_wg.compute_delta_opd_reward(batch)
-                                        batch = batch.union(delta_output)
-
-                                response_mask = batch.batch["response_mask"]
-                                metrics.update(
-                                    _compute_delta_opd_metrics(
-                                        delta=batch.batch["delta_log_ratio"],
-                                        rm_scores=batch.batch["rm_scores"],
-                                        response_mask=response_mask,
-                                        student_topk_log_probs=batch.batch.get("student_top_k_log_probs", None),
-                                    )
-                                )
-                                metrics.update(
-                                    _compute_student_weighted_teacher_logprob_metrics(
-                                        student_topk_log_probs=batch.batch["student_top_k_log_probs"],
-                                        teacher_on_student_log_probs=batch.batch["teacher_on_student_log_probs"],
-                                        teacher_ref_on_student_log_probs=batch.batch[
-                                            "teacher_ref_on_student_log_probs"
+                                    teacher_ref_tensors = {
+                                        "teacher_ref_on_student_log_probs": teacher_ref_raw.batch[
+                                            "teacher_on_student_log_probs"
                                         ],
-                                        response_mask=response_mask,
-                                    )
-                                )
-                                if "teacher_ref_overlap_mask" in batch.batch.keys():
+                                    }
+                                    if "teacher_entropy" in teacher_ref_raw.batch.keys():
+                                        teacher_ref_tensors["teacher_ref_entropy"] = teacher_ref_raw.batch["teacher_entropy"]
+                                    if "overlap_mask" in teacher_ref_raw.batch.keys():
+                                        teacher_ref_tensors["teacher_ref_overlap_mask"] = teacher_ref_raw.batch[
+                                            "overlap_mask"
+                                        ]
+                                    batch = batch.union(DataProto.from_dict(tensors=teacher_ref_tensors))
+
+                                    if reward_mode == "exopd":
+                                        with marked_timer("compute_exopd_reward", timing_raw, color="orange"):
+                                            delta_output = self.actor_rollout_wg.compute_exopd_reward(batch)
+                                            batch = batch.union(delta_output)
+                                        metrics["exopd/lambda"] = self.exopd_lambda
+                                        _rm = batch.batch["response_mask"]
+                                        metrics["exopd/opd_reward_mean"] = masked_mean(
+                                            batch.batch["opd_rm_scores"].mean(dim=-1)
+                                            if batch.batch["opd_rm_scores"].dim() == 3
+                                            else batch.batch["opd_rm_scores"], _rm
+                                        ).detach().item()
+                                        metrics["exopd/delta_reward_mean"] = masked_mean(
+                                            batch.batch["exopd_delta_rm_scores"].mean(dim=-1)
+                                            if batch.batch["exopd_delta_rm_scores"].dim() == 3
+                                            else batch.batch["exopd_delta_rm_scores"], _rm
+                                        ).detach().item()
+                                    else:
+                                        with marked_timer("compute_delta_opd_reward", timing_raw, color="orange"):
+                                            delta_output = self.actor_rollout_wg.compute_delta_opd_reward(batch)
+                                            batch = batch.union(delta_output)
+
+                                    response_mask = batch.batch["response_mask"]
                                     metrics.update(
-                                        _compute_ref_teacher_overlap_metrics(
+                                        _compute_delta_opd_metrics(
+                                            delta=batch.batch["delta_log_ratio"],
+                                            rm_scores=batch.batch["rm_scores"],
+                                            response_mask=response_mask,
+                                            student_topk_log_probs=batch.batch.get("student_top_k_log_probs", None),
+                                        )
+                                    )
+                                    metrics.update(
+                                        _compute_student_weighted_teacher_logprob_metrics(
+                                            student_topk_log_probs=batch.batch["student_top_k_log_probs"],
+                                            teacher_on_student_log_probs=batch.batch["teacher_on_student_log_probs"],
                                             teacher_ref_on_student_log_probs=batch.batch[
                                                 "teacher_ref_on_student_log_probs"
                                             ],
-                                            teacher_ref_overlap_mask=batch.batch["teacher_ref_overlap_mask"],
                                             response_mask=response_mask,
                                         )
                                     )
-                                if "teacher_entropy" in batch.batch.keys():
-                                    metrics["teacher/entropy"] = masked_mean(
-                                        batch.batch["teacher_entropy"], response_mask
-                                    ).detach().item()
-                                if "teacher_ref_entropy" in batch.batch.keys():
-                                    metrics["teacher_ref/entropy"] = masked_mean(
-                                        batch.batch["teacher_ref_entropy"], response_mask
-                                    ).detach().item()
-                                if "teacher_entropy" in batch.batch.keys() and "teacher_ref_entropy" in batch.batch.keys():
-                                    metrics["teacher/entropy_minus_ref"] = masked_mean(
-                                        batch.batch["teacher_entropy"] - batch.batch["teacher_ref_entropy"],
-                                        response_mask,
-                                    ).detach().item()
-                            elif reward_mode == "mt_opd":
-                                # --- MT-OPD: route per-domain RL teacher, then standard OPD distillation ---
-                                for i, extra_wg in enumerate(self.mt_rm_wgs, start=1):
-                                    teacher_key = f"mt_teacher_{i}_on_student_log_probs"
-                                    if self.teacher_forward_overlap and teacher_key in scoring_output.batch:
-                                        # The joint scorer already ran this colocated teacher.
-                                        continue
-                                    with marked_timer(f"compute_mt_rm_{i}_score", timing_raw, color="magenta"):
-                                        extra_raw = extra_wg.compute_rm_score(batch)
-                                    batch = batch.union(DataProto.from_dict(tensors={
-                                        teacher_key: extra_raw.batch["teacher_on_student_log_probs"],
-                                    }))
+                                    if "teacher_ref_overlap_mask" in batch.batch.keys():
+                                        metrics.update(
+                                            _compute_ref_teacher_overlap_metrics(
+                                                teacher_ref_on_student_log_probs=batch.batch[
+                                                    "teacher_ref_on_student_log_probs"
+                                                ],
+                                                teacher_ref_overlap_mask=batch.batch["teacher_ref_overlap_mask"],
+                                                response_mask=response_mask,
+                                            )
+                                        )
+                                    if "teacher_entropy" in batch.batch.keys():
+                                        metrics["teacher/entropy"] = masked_mean(
+                                            batch.batch["teacher_entropy"], response_mask
+                                        ).detach().item()
+                                    if "teacher_ref_entropy" in batch.batch.keys():
+                                        metrics["teacher_ref/entropy"] = masked_mean(
+                                            batch.batch["teacher_ref_entropy"], response_mask
+                                        ).detach().item()
+                                    if "teacher_entropy" in batch.batch.keys() and "teacher_ref_entropy" in batch.batch.keys():
+                                        metrics["teacher/entropy_minus_ref"] = masked_mean(
+                                            batch.batch["teacher_entropy"] - batch.batch["teacher_ref_entropy"],
+                                            response_mask,
+                                        ).detach().item()
+                                elif reward_mode == "mt_opd":
+                                    # --- MT-OPD: route per-domain RL teacher, then standard OPD distillation ---
+                                    for i, extra_wg in enumerate(self.mt_rm_wgs, start=1):
+                                        teacher_key = f"mt_teacher_{i}_on_student_log_probs"
+                                        if self.teacher_forward_overlap and teacher_key in scoring_output.batch:
+                                            # The joint scorer already ran this colocated teacher.
+                                            continue
+                                        with marked_timer(f"compute_mt_rm_{i}_score", timing_raw, color="magenta"):
+                                            extra_raw = extra_wg.compute_rm_score(batch)
+                                        batch = batch.union(DataProto.from_dict(tensors={
+                                            teacher_key: extra_raw.batch["teacher_on_student_log_probs"],
+                                        }))
 
-                                domains = batch.non_tensor_batch.get("domain", None)
-                                if domains is None:
-                                    raise ValueError(
-                                        "reward_mode=mt_opd requires non_tensor_batch['domain'] "
-                                        "on the training batch"
+                                    domains = batch.non_tensor_batch.get("domain", None)
+                                    if domains is None:
+                                        raise ValueError(
+                                            "reward_mode=mt_opd requires non_tensor_batch['domain'] "
+                                            "on the training batch"
+                                        )
+
+                                    teacher_logps: list[torch.Tensor] = [batch.batch["teacher_on_student_log_probs"]]
+                                    i = 1
+                                    while f"mt_teacher_{i}_on_student_log_probs" in batch.batch.keys():
+                                        teacher_logps.append(batch.batch[f"mt_teacher_{i}_on_student_log_probs"])
+                                        i += 1
+                                    if len(teacher_logps) != len(self.mt_teacher_domains):
+                                        raise ValueError(
+                                            f"MT-OPD teacher count mismatch: got {len(teacher_logps)} logprob "
+                                            f"tensors but mt_opd.teacher_domains has "
+                                            f"{len(self.mt_teacher_domains)} entries"
+                                        )
+
+                                    domain_weights = build_domain_weights(
+                                        domains=domains,
+                                        domain_order=self.mt_teacher_domains,
+                                        device=teacher_logps[0].device,
+                                        weighting=self.mt_domain_weighting,
                                     )
-
-                                teacher_logps: list[torch.Tensor] = [batch.batch["teacher_on_student_log_probs"]]
-                                i = 1
-                                while f"mt_teacher_{i}_on_student_log_probs" in batch.batch.keys():
-                                    teacher_logps.append(batch.batch[f"mt_teacher_{i}_on_student_log_probs"])
-                                    i += 1
-                                if len(teacher_logps) != len(self.mt_teacher_domains):
-                                    raise ValueError(
-                                        f"MT-OPD teacher count mismatch: got {len(teacher_logps)} logprob "
-                                        f"tensors but mt_opd.teacher_domains has "
-                                        f"{len(self.mt_teacher_domains)} entries"
+                                    routed_lp = select_routed_teacher_logprobs(
+                                        teacher_logps, domain_weights
                                     )
+                                    if "mt_teacher_1_overlap_mask" in batch.batch.keys():
+                                        # top_p_intersec: each teacher scored its own nucleus mask;
+                                        # keep the routed teacher's per sample (one-hot routing only).
+                                        from verl.workers.actor.mt_opd import select_routed_teacher_masks
 
-                                domain_weights = build_domain_weights(
-                                    domains=domains,
-                                    domain_order=self.mt_teacher_domains,
-                                    device=teacher_logps[0].device,
-                                    weighting=self.mt_domain_weighting,
-                                )
-                                routed_lp = select_routed_teacher_logprobs(
-                                    teacher_logps, domain_weights
-                                )
-                                if "mt_teacher_1_overlap_mask" in batch.batch.keys():
-                                    # top_p_intersec: each teacher scored its own nucleus mask;
-                                    # keep the routed teacher's per sample (one-hot routing only).
-                                    from verl.workers.actor.mt_opd import select_routed_teacher_masks
-
-                                    teacher_masks = [batch.batch["overlap_mask"]] + [
-                                        batch.batch[f"mt_teacher_{j}_overlap_mask"]
-                                        for j in range(1, len(teacher_logps))
-                                    ]
-                                    batch.batch["overlap_mask"] = select_routed_teacher_masks(
-                                        teacher_masks, domain_weights
+                                        teacher_masks = [batch.batch["overlap_mask"]] + [
+                                            batch.batch[f"mt_teacher_{j}_overlap_mask"]
+                                            for j in range(1, len(teacher_logps))
+                                        ]
+                                        batch.batch["overlap_mask"] = select_routed_teacher_masks(
+                                            teacher_masks, domain_weights
+                                        )
+                                        del teacher_masks
+                                    # M3: teachers already scored every token; use their
+                                    # agreement instead of discarding it. Must happen before
+                                    # compute_distillation_reward, which consumes this key.
+                                    routed_lp, conflict_token_weight, _cm = apply_teacher_conflict_policy(
+                                        routed_logprobs=routed_lp,
+                                        teacher_logprobs=teacher_logps,
+                                        response_mask=batch.batch["response_mask"],
+                                        policy=self.mt_conflict_policy,
+                                        conflict_nats=self.mt_conflict_nats,
+                                        conflict_quantile=self.mt_conflict_quantile,
                                     )
-                                    del teacher_masks
-                                # M3: teachers already scored every token; use their
-                                # agreement instead of discarding it. Must happen before
-                                # compute_distillation_reward, which consumes this key.
-                                routed_lp, conflict_token_weight, _cm = apply_teacher_conflict_policy(
-                                    routed_logprobs=routed_lp,
-                                    teacher_logprobs=teacher_logps,
-                                    response_mask=batch.batch["response_mask"],
-                                    policy=self.mt_conflict_policy,
-                                    conflict_nats=self.mt_conflict_nats,
-                                    conflict_quantile=self.mt_conflict_quantile,
-                                )
-                                metrics.update(_cm)
-                                batch.batch["teacher_on_student_log_probs"] = routed_lp
+                                    metrics.update(_cm)
+                                    batch.batch["teacher_on_student_log_probs"] = routed_lp
 
-                                with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
-                                    reward_input = batch
-                                    if self.large_batch and strategy in ("only_stu", "top_p_intersec"):
-                                        # The reward reads only these (dp_actor.compute_distillation_reward);
-                                        # the per-teacher tensors and the rest stay on the driver.
-                                        reward_input = batch.select(batch_keys=[k for k in (
-                                            "student_top_k_log_probs",
-                                            "teacher_on_student_log_probs", "overlap_mask",
-                                        ) if k in batch.batch.keys()], non_tensor_batch_keys=[])
-                                    distillation_output = self.actor_rollout_wg.compute_distillation_reward(reward_input)
-                                    del reward_input
-                                    batch = batch.union(distillation_output)
+                                    with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
+                                        reward_input = batch
+                                        if self.large_batch and strategy in ("only_stu", "top_p_intersec"):
+                                            # The reward reads only these (dp_actor.compute_distillation_reward);
+                                            # the per-teacher tensors and the rest stay on the driver.
+                                            reward_input = batch.select(batch_keys=[k for k in (
+                                                "student_top_k_log_probs",
+                                                "teacher_on_student_log_probs", "overlap_mask",
+                                            ) if k in batch.batch.keys()], non_tensor_batch_keys=[])
+                                        distillation_output = self.actor_rollout_wg.compute_distillation_reward(reward_input)
+                                        del reward_input
+                                        batch = batch.union(distillation_output)
 
-                                response_mask = batch.batch["response_mask"]
-                                metrics["mt_opd/rm_scores_mean"] = masked_mean(
-                                    batch.batch["rm_scores"].sum(dim=-1), response_mask
-                                ).item()
-                                if "teacher_entropy" in batch.batch.keys():
-                                    metrics["mt_opd/teacher_entropy"] = masked_mean(
-                                        batch.batch["teacher_entropy"], response_mask
-                                    ).detach().item()
+                                    response_mask = batch.batch["response_mask"]
+                                    metrics["mt_opd/rm_scores_mean"] = masked_mean(
+                                        batch.batch["rm_scores"].sum(dim=-1), response_mask
+                                    ).item()
+                                    if "teacher_entropy" in batch.batch.keys():
+                                        metrics["mt_opd/teacher_entropy"] = masked_mean(
+                                            batch.batch["teacher_entropy"], response_mask
+                                        ).detach().item()
 
-                                # Per-domain shares and cross-teacher conflict. Without
-                                # these a mixture-weight sweep cannot be interpreted:
-                                # gradient share follows token share, which diverges from
-                                # prompt share by two orders of magnitude here. The
-                                # conflict metrics reuse teacher_logps, already computed
-                                # for every teacher and otherwise discarded by routing.
-                                metrics.update(
-                                    compute_domain_share_metrics(
+                                    # Per-domain shares and cross-teacher conflict. Without
+                                    # these a mixture-weight sweep cannot be interpreted:
+                                    # gradient share follows token share, which diverges from
+                                    # prompt share by two orders of magnitude here. The
+                                    # conflict metrics reuse teacher_logps, already computed
+                                    # for every teacher and otherwise discarded by routing.
+                                    metrics.update(
+                                        compute_domain_share_metrics(
+                                            domains=domains,
+                                            response_mask=response_mask,
+                                            rm_scores=batch.batch["rm_scores"],
+                                        )
+                                    )
+                                    # Missing cross-domain predictions must not masquerade as disagreement.
+                                    routed_teachers = bool(batch.meta_info.get("mt_teacher_routed", False))
+                                    metrics["mt_opd/route_before_forward"] = float(routed_teachers)
+                                    if not routed_teachers:
+                                        metrics.update(
+                                            compute_teacher_conflict_metrics(
+                                                teacher_logprobs=teacher_logps,
+                                                response_mask=response_mask,
+                                                domains=domains,
+                                            )
+                                        )
+                                    if self.large_batch:
+                                        # Host memory: only the routed teacher tensors are used from here on.
+                                        del teacher_logps
+                                        for _key in list(batch.batch.keys()):
+                                            if _key.startswith("mt_teacher_"):
+                                                batch.batch.pop(_key)
+
+                                    # M1: rebalance gradient share across domains. Computed
+                                    # here because this is where domain labels live, and
+                                    # passed as a tensor so it survives the dynamic-batch
+                                    # reordering that a numpy string array would not.
+                                    if (
+                                        self.mt_reward_scale_anchored
+                                        and self._mt_reward_anchor is None
+                                    ):
+                                        # Anchor M2v2 at this run's own first batch so step 1
+                                        # is exactly M1 and only the *drift* in gap magnitude
+                                        # moves shares afterwards. Captured from the share
+                                        # metrics just logged this step (reward_abs_mean).
+                                        self._mt_reward_anchor = {
+                                            str(d): metrics[f"mt_opd/domain/{d}/reward_abs_mean"]
+                                            for d in set(map(str, domains))
+                                            if f"mt_opd/domain/{d}/reward_abs_mean" in metrics
+                                        }
+                                    dom_w = compute_domain_loss_weights(
                                         domains=domains,
                                         response_mask=response_mask,
+                                        target_shares=self.mt_target_gradient_shares,
                                         rm_scores=batch.batch["rm_scores"],
+                                        normalize_reward_scale=self.mt_normalize_reward_scale,
+                                        reward_scale_stat=self.mt_reward_scale_stat,
+                                        reward_scale_direction=self.mt_reward_scale_direction,
+                                        reward_anchor=(
+                                            self._mt_reward_anchor
+                                            if self.mt_reward_scale_anchored
+                                            else None
+                                        ),
                                     )
-                                )
-                                # Missing cross-domain predictions must not masquerade as disagreement.
-                                routed_teachers = bool(batch.meta_info.get("mt_teacher_routed", False))
-                                metrics["mt_opd/route_before_forward"] = float(routed_teachers)
-                                if not routed_teachers:
-                                    metrics.update(
-                                        compute_teacher_conflict_metrics(
-                                            teacher_logprobs=teacher_logps,
-                                            response_mask=response_mask,
-                                            domains=domains,
-                                        )
-                                    )
-                                if self.large_batch:
-                                    # Host memory: only the routed teacher tensors are used from here on.
-                                    del teacher_logps
-                                    for _key in list(batch.batch.keys()):
-                                        if _key.startswith("mt_teacher_"):
-                                            batch.batch.pop(_key)
+                                    # M3 mask policy folds into the same per-sequence weight
+                                    # channel, so M1/M2/M3 compose without a second hook.
+                                    if conflict_token_weight is not None:
+                                        per_seq = (
+                                            conflict_token_weight * response_mask
+                                        ).sum(dim=-1) / response_mask.sum(dim=-1).clamp(min=1.0)
+                                        dom_w = per_seq if dom_w is None else dom_w * per_seq
+                                    if dom_w is not None:
+                                        batch.batch["domain_loss_weight"] = dom_w
+                                        for dom in sorted(set(str(d) for d in domains)):
+                                            sel = [i for i, d in enumerate(domains) if str(d) == dom]
+                                            if sel:
+                                                metrics[f"mt_opd/domain/{dom}/loss_weight"] = (
+                                                    dom_w[sel[0]].item()
+                                                )
 
-                                # M1: rebalance gradient share across domains. Computed
-                                # here because this is where domain labels live, and
-                                # passed as a tensor so it survives the dynamic-batch
-                                # reordering that a numpy string array would not.
-                                if (
-                                    self.mt_reward_scale_anchored
-                                    and self._mt_reward_anchor is None
-                                ):
-                                    # Anchor M2v2 at this run's own first batch so step 1
-                                    # is exactly M1 and only the *drift* in gap magnitude
-                                    # moves shares afterwards. Captured from the share
-                                    # metrics just logged this step (reward_abs_mean).
-                                    self._mt_reward_anchor = {
-                                        str(d): metrics[f"mt_opd/domain/{d}/reward_abs_mean"]
-                                        for d in set(map(str, domains))
-                                        if f"mt_opd/domain/{d}/reward_abs_mean" in metrics
-                                    }
-                                dom_w = compute_domain_loss_weights(
-                                    domains=domains,
-                                    response_mask=response_mask,
-                                    target_shares=self.mt_target_gradient_shares,
-                                    rm_scores=batch.batch["rm_scores"],
-                                    normalize_reward_scale=self.mt_normalize_reward_scale,
-                                    reward_scale_stat=self.mt_reward_scale_stat,
-                                    reward_scale_direction=self.mt_reward_scale_direction,
-                                    reward_anchor=(
-                                        self._mt_reward_anchor
-                                        if self.mt_reward_scale_anchored
-                                        else None
-                                    ),
-                                )
-                                # M3 mask policy folds into the same per-sequence weight
-                                # channel, so M1/M2/M3 compose without a second hook.
-                                if conflict_token_weight is not None:
-                                    per_seq = (
-                                        conflict_token_weight * response_mask
-                                    ).sum(dim=-1) / response_mask.sum(dim=-1).clamp(min=1.0)
-                                    dom_w = per_seq if dom_w is None else dom_w * per_seq
-                                if dom_w is not None:
-                                    batch.batch["domain_loss_weight"] = dom_w
-                                    for dom in sorted(set(str(d) for d in domains)):
-                                        sel = [i for i, d in enumerate(domains) if str(d) == dom]
-                                        if sel:
-                                            metrics[f"mt_opd/domain/{dom}/loss_weight"] = (
-                                                dom_w[sel[0]].item()
-                                            )
-
-                            elif top_k > 0:
-                                # All distillation reward calculation is now moved to GPU worker (actor_rollout_wg)
-                                # for efficiency and to reduce CPU tensor ops.
-                                # compute_distillation_reward computes S_on_T and then rm_scores.
-                                with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
-                                    distillation_output = self.actor_rollout_wg.compute_distillation_reward(batch)
-                                    batch = batch.union(distillation_output)
+                                elif top_k > 0:
+                                    # All distillation reward calculation is now moved to GPU worker (actor_rollout_wg)
+                                    # for efficiency and to reduce CPU tensor ops.
+                                    # compute_distillation_reward computes S_on_T and then rm_scores.
+                                    with marked_timer("compute_distillation_reward", timing_raw, color="orange"):
+                                        distillation_output = self.actor_rollout_wg.compute_distillation_reward(batch)
+                                        batch = batch.union(distillation_output)
                         
-                        # Plot overlapping tokens for Reverse KL
-                        if (self.global_steps == 1 or self.global_steps % 10 == 0) and "student_valid_counts" in batch.batch.keys():
-                            try:
-                                import matplotlib.pyplot as plt
-                                import swanlab
+                            # Plot overlapping tokens for Reverse KL
+                            if (self.global_steps == 1 or self.global_steps % 10 == 0) and "student_valid_counts" in batch.batch.keys():
+                                try:
+                                    import matplotlib.pyplot as plt
+                                    import swanlab
 
-                                response_mask = batch.batch["response_mask"]
-                                valid_denom = response_mask.sum(dim=0) + 1e-6
+                                    response_mask = batch.batch["response_mask"]
+                                    valid_denom = response_mask.sum(dim=0) + 1e-6
 
-                                plot_data = {}
+                                    plot_data = {}
                                 
-                                # Calculate Student Candidates
-                                if "student_valid_counts" in batch.batch.keys():
-                                    student_counts = batch.batch["student_valid_counts"].float()
-                                    avg_student_counts = (student_counts * response_mask).sum(dim=0) / valid_denom
-                                    plot_data["Student"] = avg_student_counts.detach().cpu().numpy()
+                                    # Calculate Student Candidates
+                                    if "student_valid_counts" in batch.batch.keys():
+                                        student_counts = batch.batch["student_valid_counts"].float()
+                                        avg_student_counts = (student_counts * response_mask).sum(dim=0) / valid_denom
+                                        plot_data["Student"] = avg_student_counts.detach().cpu().numpy()
                                 
-                                # Calculate Teacher and Overlap Candidates if available
-                                if "teacher_valid_counts" in batch.batch.keys():
-                                    teacher_counts = batch.batch["teacher_valid_counts"].float()
-                                    avg_teacher_counts = (teacher_counts * response_mask).sum(dim=0) / valid_denom
-                                    plot_data["Teacher"] = avg_teacher_counts.detach().cpu().numpy()
+                                    # Calculate Teacher and Overlap Candidates if available
+                                    if "teacher_valid_counts" in batch.batch.keys():
+                                        teacher_counts = batch.batch["teacher_valid_counts"].float()
+                                        avg_teacher_counts = (teacher_counts * response_mask).sum(dim=0) / valid_denom
+                                        plot_data["Teacher"] = avg_teacher_counts.detach().cpu().numpy()
                                     
-                                if "overlap_mask" in batch.batch.keys():
-                                    # overlap_mask is (BS, SeqLen, K), sum over K to get counts
-                                    overlap_mask = batch.batch["overlap_mask"].float()
-                                    overlap_counts = overlap_mask.sum(dim=-1)  # (BS, SeqLen)
-                                    avg_overlap_counts = (overlap_counts * response_mask).sum(dim=0) / valid_denom
-                                    plot_data["Overlap"] = avg_overlap_counts.detach().cpu().numpy()
+                                    if "overlap_mask" in batch.batch.keys():
+                                        # overlap_mask is (BS, SeqLen, K), sum over K to get counts
+                                        overlap_mask = batch.batch["overlap_mask"].float()
+                                        overlap_counts = overlap_mask.sum(dim=-1)  # (BS, SeqLen)
+                                        avg_overlap_counts = (overlap_counts * response_mask).sum(dim=0) / valid_denom
+                                        plot_data["Overlap"] = avg_overlap_counts.detach().cpu().numpy()
                                 
-                                # Plot 1: Candidate Counts
-                                plt.figure(figsize=(10, 6))
-                                for label, data in plot_data.items():
-                                    mean_val = data.mean()
-                                    plt.plot(data, label=f"Avg {label} (mean: {mean_val:.2f})")
-                                
-                                plt.title(f"Avg Candidate Tokens per Position (Step {self.global_steps})")
-                                plt.xlabel("Position")
-                                plt.ylabel("Avg Candidate Count")
-                                plt.legend()
-                                plt.grid(True)
-                                plt.tight_layout()
-                                
-                                count_plot = swanlab.Image(plt, caption=f"Candidate Counts (Step {self.global_steps})")
-                                plt.close()
-                                
-                                # Plot 2: Ratios
-                                log_payload = {"viz/candidate_counts": count_plot}
-                                
-                                if "Overlap" in plot_data and "Student" in plot_data and "Teacher" in plot_data:
-                                    ratio_student = plot_data["Overlap"] / (plot_data["Student"] + 1e-6)
-                                    ratio_teacher = plot_data["Overlap"] / (plot_data["Teacher"] + 1e-6)
-                                    
-                                    # Plot 2a: Overlap / Student
+                                    # Plot 1: Candidate Counts
                                     plt.figure(figsize=(10, 6))
-                                    plt.plot(ratio_student, label=f"Overlap / Student (mean: {ratio_student.mean():.2f})", color='tab:blue')
-                                    plt.title(f"Overlap / Student Ratio (Step {self.global_steps})")
+                                    for label, data in plot_data.items():
+                                        mean_val = data.mean()
+                                        plt.plot(data, label=f"Avg {label} (mean: {mean_val:.2f})")
+                                
+                                    plt.title(f"Avg Candidate Tokens per Position (Step {self.global_steps})")
                                     plt.xlabel("Position")
-                                    plt.ylabel("Ratio")
-                                    plt.ylim(-0.05, 1.05)
+                                    plt.ylabel("Avg Candidate Count")
                                     plt.legend()
                                     plt.grid(True)
                                     plt.tight_layout()
-                                    
-                                    ratio_student_plot = swanlab.Image(plt, caption=f"Overlap / Student Ratio (Step {self.global_steps})")
-                                    plt.close()
-                                    log_payload["viz/overlap_ratio_student"] = ratio_student_plot
-
-                                    # Plot 2b: Overlap / Teacher
-                                    plt.figure(figsize=(10, 6))
-                                    plt.plot(ratio_teacher, label=f"Overlap / Teacher (mean: {ratio_teacher.mean():.2f})", color='tab:orange')
-                                    plt.title(f"Overlap / Teacher Ratio (Step {self.global_steps})")
-                                    plt.xlabel("Position")
-                                    plt.ylabel("Ratio")
-                                    plt.ylim(-0.05, 1.05)
-                                    plt.legend()
-                                    plt.grid(True)
-                                    plt.tight_layout()
-                                    
-                                    ratio_teacher_plot = swanlab.Image(plt, caption=f"Overlap / Teacher Ratio (Step {self.global_steps})")
-                                    plt.close()
-                                    log_payload["viz/overlap_ratio_teacher"] = ratio_teacher_plot
-
-                                logger.log(log_payload, step=self.global_steps)
-                                print(f"Logged candidate plots to SwanLab at step {self.global_steps}")
                                 
-                            except Exception as e:
-                                print(f"Error plotting candidate counts: {e}")
+                                    count_plot = swanlab.Image(plt, caption=f"Candidate Counts (Step {self.global_steps})")
+                                    plt.close()
+                                
+                                    # Plot 2: Ratios
+                                    log_payload = {"viz/candidate_counts": count_plot}
+                                
+                                    if "Overlap" in plot_data and "Student" in plot_data and "Teacher" in plot_data:
+                                        ratio_student = plot_data["Overlap"] / (plot_data["Student"] + 1e-6)
+                                        ratio_teacher = plot_data["Overlap"] / (plot_data["Teacher"] + 1e-6)
+                                    
+                                        # Plot 2a: Overlap / Student
+                                        plt.figure(figsize=(10, 6))
+                                        plt.plot(ratio_student, label=f"Overlap / Student (mean: {ratio_student.mean():.2f})", color='tab:blue')
+                                        plt.title(f"Overlap / Student Ratio (Step {self.global_steps})")
+                                        plt.xlabel("Position")
+                                        plt.ylabel("Ratio")
+                                        plt.ylim(-0.05, 1.05)
+                                        plt.legend()
+                                        plt.grid(True)
+                                        plt.tight_layout()
+                                    
+                                        ratio_student_plot = swanlab.Image(plt, caption=f"Overlap / Student Ratio (Step {self.global_steps})")
+                                        plt.close()
+                                        log_payload["viz/overlap_ratio_student"] = ratio_student_plot
+
+                                        # Plot 2b: Overlap / Teacher
+                                        plt.figure(figsize=(10, 6))
+                                        plt.plot(ratio_teacher, label=f"Overlap / Teacher (mean: {ratio_teacher.mean():.2f})", color='tab:orange')
+                                        plt.title(f"Overlap / Teacher Ratio (Step {self.global_steps})")
+                                        plt.xlabel("Position")
+                                        plt.ylabel("Ratio")
+                                        plt.ylim(-0.05, 1.05)
+                                        plt.legend()
+                                        plt.grid(True)
+                                        plt.tight_layout()
+                                    
+                                        ratio_teacher_plot = swanlab.Image(plt, caption=f"Overlap / Teacher Ratio (Step {self.global_steps})")
+                                        plt.close()
+                                        log_payload["viz/overlap_ratio_teacher"] = ratio_teacher_plot
+
+                                    logger.log(log_payload, step=self.global_steps)
+                                    print(f"Logged candidate plots to SwanLab at step {self.global_steps}")
+                                
+                                except Exception as e:
+                                    print(f"Error plotting candidate counts: {e}")
                         
                         
-                        # Keep student_top_k_log_probs for potential use in policy loss computation
-                        # Only pop temporary visualization data
-                        if "student_valid_counts" in batch.batch.keys():
-                             batch.batch.pop("student_valid_counts")
-                        if "teacher_valid_counts" in batch.batch.keys():
-                             batch.batch.pop("teacher_valid_counts")
-                        if "overlap_counts" in batch.batch.keys():
-                             batch.batch.pop("overlap_counts")
+                            # Keep student_top_k_log_probs for potential use in policy loss computation
+                            # Only pop temporary visualization data
+                            if "student_valid_counts" in batch.batch.keys():
+                                 batch.batch.pop("student_valid_counts")
+                            if "teacher_valid_counts" in batch.batch.keys():
+                                 batch.batch.pop("teacher_valid_counts")
+                            if "overlap_counts" in batch.batch.keys():
+                                 batch.batch.pop("overlap_counts")
 
 
-                        # Async rollout (rollout.mode=async) scores every
-                        # trajectory inline during generation, via the per-sample
-                        # reward loop in agent_loop.py. Those scores already live
-                        # in batch["rm_scores"] (computed on the shared subprocess
-                        # sandbox pool for code RL). Reuse them instead of
-                        # recomputing the whole batch here, which would re-run
-                        # every testcase and throw away the generation/scoring
-                        # overlap. Gate on `not self.use_rm` so OPD / reward-model
-                        # runs -- which legitimately set rm_scores via the reward
-                        # model above (~line 1727) -- keep their existing path.
-                        inline_reward_done = should_reuse_inline_reward(
-                            self.config,
-                            use_rm=self.use_rm,
-                            has_rm_scores="rm_scores" in batch.batch.keys(),
-                            is_validation=False,
-                        )
-                        future_reward = None
-                        use_distributed_reward = should_use_distributed_reward(self.config)
-                        if inline_reward_done:
-                            reward_tensor = batch.batch["rm_scores"].clone()
-                            reward_extra_infos_dict = collect_inline_reward_extra_infos(batch)
-                            if "format_mask" in reward_extra_infos_dict:
-                                batch.batch["format_mask"] = reward_extra_infos_dict["format_mask"]
-                        elif self.config.reward_model.launch_reward_fn_async:
-                            if use_distributed_reward:
-                                future_reward = submit_reward_distributed(
-                                    data=batch, config=self.config, tokenizer=self.tokenizer
-                                )
-                            else:
-                                future_reward = compute_reward_async.remote(
-                                    data=batch, config=self.config, tokenizer=self.tokenizer
-                                )
-                        else:
-                            if use_distributed_reward:
-                                reward_tensor, reward_extra_infos_dict = compute_reward_distributed(
-                                    data=batch, config=self.config, tokenizer=self.tokenizer
-                                )
-                            else:
-                                reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
-                            if "format_mask" in reward_extra_infos_dict.keys():
-                                batch.batch["format_mask"] = reward_extra_infos_dict["format_mask"]
-                    
-                    from verl.trainer.ppo.rollout_corr_helper import (
-                        compute_rollout_correction_and_add_to_batch,
-                        maybe_apply_rollout_correction,
-                    )
-
-                    rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-                    need_recomputation = maybe_apply_rollout_correction(
-                        batch=batch,
-                        rollout_corr_config=rollout_corr_config,
-                        policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
-                    )
-                    if need_recomputation:
-                        # Optimization: Reuse data if available from Distillation Phase
-                        entropys = None
-                        if "old_log_probs" in batch.batch.keys() and "entropys" in batch.batch.keys():
-                             entropys = batch.batch["entropys"]
-                             print("We don't need to re-merge old_log_probs, it's already there.")
-
-                        else:
-                             # Legacy Path: Must recompute if not present
-                             with marked_timer("old_log_prob", timing_raw, color="blue"):
-                                 old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
-                                 entropys = old_log_prob.batch["entropys"]
-                                 batch = batch.union(old_log_prob)
-                                 
-                                 # Remove top-k keys from old_log_prob if they already exist in batch
-                                 # (they may have been modified for union strategy)
-                                 for key in ["student_top_k_ids", "student_top_k_log_probs"]:
-                                     if key in batch.batch.keys() and key in old_log_prob.batch.keys():
-                                         pass # Already handled by union? Warning: Union might overwrite if not careful.
-                                         # The original code had a manual check here, but batch.union generally overwrites.
-                                         # Assuming Actor's new log prob output is the "source of truth" if we recompute.
-
-                        if entropys is not None:
-                            response_masks = batch.batch["response_mask"]
-                            if "format_mask" in batch.batch.keys():
-                                response_masks = response_masks * batch.batch["format_mask"].unsqueeze(-1)
-                            
-                            loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
-                            entropy_agg = agg_loss(
-                                loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode
+                            # Async rollout (rollout.mode=async) scores every
+                            # trajectory inline during generation, via the per-sample
+                            # reward loop in agent_loop.py. Those scores already live
+                            # in batch["rm_scores"] (computed on the shared subprocess
+                            # sandbox pool for code RL). Reuse them instead of
+                            # recomputing the whole batch here, which would re-run
+                            # every testcase and throw away the generation/scoring
+                            # overlap. Gate on `not self.use_rm` so OPD / reward-model
+                            # runs -- which legitimately set rm_scores via the reward
+                            # model above (~line 1727) -- keep their existing path.
+                            inline_reward_done = should_reuse_inline_reward(
+                                self.config,
+                                use_rm=self.use_rm,
+                                has_rm_scores="rm_scores" in batch.batch.keys(),
+                                is_validation=False,
                             )
-                            metrics.update({"actor/entropy": entropy_agg.detach().item()})
-
-                            # Compute teacher entropy metric if available
-                            if "teacher_entropy" in batch.batch.keys():
-                                teacher_entropy = batch.batch["teacher_entropy"]
-                                teacher_entropy_agg = agg_loss(
-                                    loss_mat=teacher_entropy, loss_mask=response_masks, loss_agg_mode=loss_agg_mode
-                                )
-                                metrics.update({"teacher/entropy": teacher_entropy_agg.detach().item()})
-
-                            # Cleanup: We are done with entropys
-                            if "entropys" in batch.batch.keys():
-                                batch.batch.pop("entropys")
-
-
-                            if "rollout_log_probs" in batch.batch.keys():
-                                # TODO: we may want to add diff of probs too.
-                                from verl.utils.debug.metrics import calculate_debug_metrics
-
-                                metrics.update(calculate_debug_metrics(batch))
-
-                    assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
-
-                    if self.use_reference_policy:
-                        # compute reference log_prob
-                        with marked_timer(str(Role.RefPolicy), timing_raw, color="olive"):
-                            if not self.ref_in_actor:
-                                ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
-                            else:
-                                ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
-                            batch = batch.union(ref_log_prob)
-
-                    # compute values
-                    if self.use_critic:
-                        with marked_timer("values", timing_raw, color="cyan"):
-                            values = self.critic_wg.compute_values(batch)
-                            batch = batch.union(values)
-
-                    with marked_timer("adv", timing_raw, color="brown"):
-                        # we combine with rule-based rm
-                        reward_extra_infos_dict: dict[str, list]
-                        # `future_reward is not None` only when reward was launched
-                        # asynchronously above; the inline (rm_scores) and sync
-                        # paths already produced reward_tensor / reward_extra_infos_dict.
-                        if self.config.reward_model.launch_reward_fn_async and future_reward is not None:
-                            if should_use_distributed_reward(self.config):
-                                reward_tensor, reward_extra_infos_dict = gather_reward_distributed(future_reward)
-                            else:
-                                reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
-                        batch.batch["token_level_scores"] = reward_tensor
-                        self._log_train_first_generation(batch, self.global_steps)
-
-                        if "true_reward_score" in reward_extra_infos_dict:
-                            true_reward_val = reward_extra_infos_dict["true_reward_score"]
-                            if isinstance(true_reward_val, torch.Tensor):
-                                batch.batch["true_reward_score"] = true_reward_val
-                            else:
-                                batch.batch["true_reward_score"] = torch.as_tensor(
-                                    true_reward_val,
-                                    device=reward_tensor.device,
-                                    dtype=reward_tensor.dtype,
-                                )
-                        else:
-                            batch.batch["true_reward_score"] = reward_tensor
-
-                        if reward_extra_infos_dict:
-                            batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
-
-                        # compute rewards. apply_kl_penalty if available
-                        if self.config.algorithm.use_kl_in_reward:
-                            batch, kl_metrics = apply_kl_penalty(
-                                batch, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty
-                            )
-                            metrics.update(kl_metrics)
-                        else:
-                            batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
-
-                        # Persist every scored generation round before DAPO
-                        # dynamic sampling can discard zero-variance groups.
-                        # `_dyn_num_gen` is incremented immediately below, so
-                        # the next round number is current + 1.
-                        self._log_rollout_data(
-                            batch,
-                            reward_extra_infos_dict,
-                            timing_raw,
-                            rollout_round=(_dyn_num_gen + 1 if _dyn_enable else 1),
-                        )
-
-                        # === DAPO dynamic sampling: drop zero-variance groups, accumulate, trim ===
-                        if _dyn_enable:
-                            _dyn_num_gen += 1
-                            # global_token_num differs per gen round; DataProto.concat asserts
-                            # meta_info equality, so drop it here and recompute after the trim.
-                            batch.meta_info.pop("global_token_num", None)
-                            _uids = batch.non_tensor_batch["uid"]
-                            _mvals = batch.non_tensor_batch.get(_dyn_metric, None)
-                            if _mvals is None:
-                                # metric not produced by the reward manager -> fall back to seq reward
-                                _mvals = batch.batch["token_level_scores"].sum(dim=-1).detach().cpu().numpy()
-                            _uid2vals = defaultdict(list)
-                            for _u, _v in zip(_uids, _mvals):
-                                _uid2vals[_u].append(_dyn_metric_float(_v))
-                            _kept_uids = {u for u, vs in _uid2vals.items() if (np.std(vs) > 0 or len(vs) == 1)}
-                            _kept_idxs = [i for i, u in enumerate(_uids) if u in _kept_uids]
-                            if _kept_idxs:
-                                _kept = batch[_kept_idxs]
-                                _dyn_accum = _kept if _dyn_accum is None else DataProto.concat([_dyn_accum, _kept])
-                            _dyn_num_prompt += len(_kept_uids)
-                            # Accumulate TRUE accuracy / difficulty over the full generated
-                            # batch (every group, pre-filter) -> honest acc/gen_full reporting.
-                            for _u, _vs in _uid2vals.items():
-                                _dyn_full_acc_sum += float(sum(_vs))
-                                _dyn_full_acc_n += len(_vs)
-                                _pr = (sum(_vs) / len(_vs)) if _vs else 0.0
-                                if _pr >= 1.0:
-                                    _dyn_full_allcorrect += 1
-                                elif _pr <= 0.0:
-                                    _dyn_full_allwrong += 1
+                            future_reward = None
+                            use_distributed_reward = should_use_distributed_reward(self.config)
+                            if inline_reward_done:
+                                reward_tensor = batch.batch["rm_scores"].clone()
+                                reward_extra_infos_dict = collect_inline_reward_extra_infos(batch)
+                                if "format_mask" in reward_extra_infos_dict:
+                                    batch.batch["format_mask"] = reward_extra_infos_dict["format_mask"]
+                            elif self.config.reward_model.launch_reward_fn_async:
+                                if use_distributed_reward:
+                                    future_reward = submit_reward_distributed(
+                                        data=batch, config=self.config, tokenizer=self.tokenizer
+                                    )
                                 else:
-                                    _dyn_full_mixed += 1
-                            _prompt_bsz = self.config.data.train_batch_size
-                            _dyn_ready = _has_complete_groups(_dyn_accum, _prompt_bsz)
-                            metrics["dyn_sampling/kept_groups_this_round"] = len(_kept_uids)
-                            metrics["dyn_sampling/total_groups_this_round"] = len(_uid2vals)
-                            metrics["dyn_sampling/num_gen_batches"] = _dyn_num_gen
-                            if not _dyn_ready:
-                                if _dyn_max_gen <= 0 or _dyn_num_gen < _dyn_max_gen:
-                                    print(
-                                        f"[dyn-sampling] kept {_dyn_num_prompt} prompts but the "
-                                        f"required batch/quota of {_prompt_bsz} is not ready "
-                                        f"(gen_round {_dyn_num_gen}); generating more..."
+                                    future_reward = compute_reward_async.remote(
+                                        data=batch, config=self.config, tokenizer=self.tokenizer
                                     )
-                                    continue
-                                print(
-                                    f"[dyn-sampling] max_num_gen_batches={_dyn_max_gen} reached with "
-                                    f"{_dyn_num_prompt} informative prompts but without a complete "
-                                    f"batch/domain quota of {_prompt_bsz}; "
-                                    f"falling back to a full unfiltered batch this step."
-                                )
-                                batch = _take_complete_groups(batch, _prompt_bsz)
                             else:
-                                batch = _take_complete_groups(_dyn_accum, _prompt_bsz)
-                            # === honest observation打点: true acc / difficulty / truncation ===
-                            if _dyn_full_acc_n > 0:
-                                metrics["acc/gen_full"] = _dyn_full_acc_sum / _dyn_full_acc_n
-                                _gt = _dyn_full_allcorrect + _dyn_full_allwrong + _dyn_full_mixed
-                                metrics["dyn_sampling/total_gen_groups"] = _gt
-                                metrics["dyn_sampling/frac_all_correct"] = _dyn_full_allcorrect / max(_gt, 1)
-                                metrics["dyn_sampling/frac_all_wrong"] = _dyn_full_allwrong / max(_gt, 1)
-                                metrics["dyn_sampling/frac_mixed"] = _dyn_full_mixed / max(_gt, 1)
-                            try:
-                                _rm = batch.batch["response_mask"]
-                                _rl = _rm.sum(dim=-1).float()
-                                _full = (_rl == _rm.shape[1])
-                                metrics["trunc/rate"] = _full.float().mean().item()
-                                metrics["resp_len/p50"] = _rl.median().item()
-                                metrics["resp_len/p95"] = torch.quantile(_rl, 0.95).item()
-                                _accv = batch.non_tensor_batch.get("acc", None)
-                                if _accv is not None:
-                                    _accnp = np.array([_dyn_metric_float(v) for v in _accv])
-                                    _fnp = _full.cpu().numpy().astype(bool)
-                                    metrics["acc/kept"] = float(_accnp.mean())
-                                    if _fnp.any():
-                                        metrics["trunc/acc_truncated"] = float(_accnp[_fnp].mean())
-                                    if (~_fnp).any():
-                                        metrics["trunc/acc_nontrunc"] = float(_accnp[~_fnp].mean())
-                            except Exception as _e:
-                                print(f"[obs-metrics] skipped: {_e}")
-                            _dyn_accum = None
-                            _dyn_num_prompt = 0
-                            _dyn_num_gen = 0
-                            _dyn_full_acc_sum = 0.0
-                            _dyn_full_acc_n = 0
-                            _dyn_full_allcorrect = 0
-                            _dyn_full_allwrong = 0
-                            _dyn_full_mixed = 0
-                            # re-balance the assembled training batch + refresh token count
-                            if self.config.trainer.balance_batch:
-                                self._balance_batch(batch, metrics=metrics)
-                            batch.meta_info["global_token_num"] = torch.sum(
-                                batch.batch["attention_mask"], dim=-1
-                            ).tolist()
-
-                        # Compute rollout correction weights centrally (once per batch)
-                        # This corrects for off-policy issues (policy mismatch, model staleness, etc.)
-                        # Also computes off-policy diagnostic metrics (KL, PPL, etc.)
-                        if rollout_corr_config is not None and "rollout_log_probs" in batch.batch:
-                            batch, is_metrics = compute_rollout_correction_and_add_to_batch(batch, rollout_corr_config)
-                            # IS and off-policy metrics already have rollout_corr/ prefix
-                            metrics.update(is_metrics)
-
-                        # compute advantages, executed on the driver process
-                        norm_adv_by_std_in_grpo = self.config.algorithm.get(
-                            "norm_adv_by_std_in_grpo", True
-                        )  # GRPO adv normalization factor
-
-                        batch = compute_advantage(
-                            batch,
-                            adv_estimator=self.config.algorithm.adv_estimator,
-                            gamma=self.config.algorithm.gamma,
-                            lam=self.config.algorithm.lam,
-                            num_repeat=self.config.actor_rollout_ref.rollout.n,
-                            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                            mask_truncated_samples=self.config.algorithm.get("mask_truncated_samples", False),
-                            clip_advantages=self.config.algorithm.get("clip_advantages", False),
-                            config=self.config.algorithm,
-                            overlong_filter=self.config.algorithm.get("overlong_filter", False),
+                                if use_distributed_reward:
+                                    reward_tensor, reward_extra_infos_dict = compute_reward_distributed(
+                                        data=batch, config=self.config, tokenizer=self.tokenizer
+                                    )
+                                else:
+                                    reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
+                                if "format_mask" in reward_extra_infos_dict.keys():
+                                    batch.batch["format_mask"] = reward_extra_infos_dict["format_mask"]
+                    
+                        from verl.trainer.ppo.rollout_corr_helper import (
+                            compute_rollout_correction_and_add_to_batch,
+                            maybe_apply_rollout_correction,
                         )
+
+                        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+                        need_recomputation = maybe_apply_rollout_correction(
+                            batch=batch,
+                            rollout_corr_config=rollout_corr_config,
+                            policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
+                        )
+                        if need_recomputation:
+                            # Optimization: Reuse data if available from Distillation Phase
+                            entropys = None
+                            if "old_log_probs" in batch.batch.keys() and "entropys" in batch.batch.keys():
+                                 entropys = batch.batch["entropys"]
+                                 print("We don't need to re-merge old_log_probs, it's already there.")
+
+                            else:
+                                 # Legacy Path: Must recompute if not present
+                                 with marked_timer("old_log_prob", timing_raw, color="blue"):
+                                     old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
+                                     entropys = old_log_prob.batch["entropys"]
+                                     batch = batch.union(old_log_prob)
+                                 
+                                     # Remove top-k keys from old_log_prob if they already exist in batch
+                                     # (they may have been modified for union strategy)
+                                     for key in ["student_top_k_ids", "student_top_k_log_probs"]:
+                                         if key in batch.batch.keys() and key in old_log_prob.batch.keys():
+                                             pass # Already handled by union? Warning: Union might overwrite if not careful.
+                                             # The original code had a manual check here, but batch.union generally overwrites.
+                                             # Assuming Actor's new log prob output is the "source of truth" if we recompute.
+
+                            if entropys is not None:
+                                response_masks = batch.batch["response_mask"]
+                                if "format_mask" in batch.batch.keys():
+                                    response_masks = response_masks * batch.batch["format_mask"].unsqueeze(-1)
+                            
+                                loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+                                entropy_agg = agg_loss(
+                                    loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode
+                                )
+                                metrics.update({"actor/entropy": entropy_agg.detach().item()})
+
+                                # Compute teacher entropy metric if available
+                                if "teacher_entropy" in batch.batch.keys():
+                                    teacher_entropy = batch.batch["teacher_entropy"]
+                                    teacher_entropy_agg = agg_loss(
+                                        loss_mat=teacher_entropy, loss_mask=response_masks, loss_agg_mode=loss_agg_mode
+                                    )
+                                    metrics.update({"teacher/entropy": teacher_entropy_agg.detach().item()})
+
+                                # Cleanup: We are done with entropys
+                                if "entropys" in batch.batch.keys():
+                                    batch.batch.pop("entropys")
+
+
+                                if "rollout_log_probs" in batch.batch.keys():
+                                    # TODO: we may want to add diff of probs too.
+                                    from verl.utils.debug.metrics import calculate_debug_metrics
+
+                                    metrics.update(calculate_debug_metrics(batch))
+
+                        assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
+
+                        if self.use_reference_policy:
+                            # compute reference log_prob
+                            with marked_timer(str(Role.RefPolicy), timing_raw, color="olive"):
+                                if not self.ref_in_actor:
+                                    ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
+                                else:
+                                    ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
+                                batch = batch.union(ref_log_prob)
+
+                        # compute values
+                        if self.use_critic:
+                            with marked_timer("values", timing_raw, color="cyan"):
+                                values = self.critic_wg.compute_values(batch)
+                                batch = batch.union(values)
+
+                        with marked_timer("adv", timing_raw, color="brown"):
+                            # we combine with rule-based rm
+                            reward_extra_infos_dict: dict[str, list]
+                            # `future_reward is not None` only when reward was launched
+                            # asynchronously above; the inline (rm_scores) and sync
+                            # paths already produced reward_tensor / reward_extra_infos_dict.
+                            if self.config.reward_model.launch_reward_fn_async and future_reward is not None:
+                                if should_use_distributed_reward(self.config):
+                                    reward_tensor, reward_extra_infos_dict = gather_reward_distributed(future_reward)
+                                else:
+                                    reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
+                            batch.batch["token_level_scores"] = reward_tensor
+                            self._log_train_first_generation(batch, self.global_steps)
+
+                            if "true_reward_score" in reward_extra_infos_dict:
+                                true_reward_val = reward_extra_infos_dict["true_reward_score"]
+                                if isinstance(true_reward_val, torch.Tensor):
+                                    batch.batch["true_reward_score"] = true_reward_val
+                                else:
+                                    batch.batch["true_reward_score"] = torch.as_tensor(
+                                        true_reward_val,
+                                        device=reward_tensor.device,
+                                        dtype=reward_tensor.dtype,
+                                    )
+                            else:
+                                batch.batch["true_reward_score"] = reward_tensor
+
+                            if reward_extra_infos_dict:
+                                batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
+
+                            # compute rewards. apply_kl_penalty if available
+                            if self.config.algorithm.use_kl_in_reward:
+                                batch, kl_metrics = apply_kl_penalty(
+                                    batch, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty
+                                )
+                                metrics.update(kl_metrics)
+                            else:
+                                batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
+
+                            # Persist every scored generation round before DAPO
+                            # dynamic sampling can discard zero-variance groups.
+                            # `_dyn_num_gen` is incremented immediately below, so
+                            # the next round number is current + 1.
+                            self._log_rollout_data(
+                                batch,
+                                reward_extra_infos_dict,
+                                timing_raw,
+                                rollout_round=(_dyn_num_gen + 1 if _dyn_enable else 1),
+                            )
+
+                            # === DAPO dynamic sampling: drop zero-variance groups, accumulate, trim ===
+                            if _dyn_enable:
+                                _dyn_num_gen += 1
+                                # global_token_num differs per gen round; DataProto.concat asserts
+                                # meta_info equality, so drop it here and recompute after the trim.
+                                batch.meta_info.pop("global_token_num", None)
+                                _uids = batch.non_tensor_batch["uid"]
+                                _mvals = batch.non_tensor_batch.get(_dyn_metric, None)
+                                if _mvals is None:
+                                    # metric not produced by the reward manager -> fall back to seq reward
+                                    _mvals = batch.batch["token_level_scores"].sum(dim=-1).detach().cpu().numpy()
+                                _uid2vals = defaultdict(list)
+                                for _u, _v in zip(_uids, _mvals):
+                                    _uid2vals[_u].append(_dyn_metric_float(_v))
+                                _kept_uids = {u for u, vs in _uid2vals.items() if (np.std(vs) > 0 or len(vs) == 1)}
+                                _kept_idxs = [i for i, u in enumerate(_uids) if u in _kept_uids]
+                                if _kept_idxs:
+                                    _kept = batch[_kept_idxs]
+                                    _dyn_accum = _kept if _dyn_accum is None else DataProto.concat([_dyn_accum, _kept])
+                                _dyn_num_prompt += len(_kept_uids)
+                                # Accumulate TRUE accuracy / difficulty over the full generated
+                                # batch (every group, pre-filter) -> honest acc/gen_full reporting.
+                                for _u, _vs in _uid2vals.items():
+                                    _dyn_full_acc_sum += float(sum(_vs))
+                                    _dyn_full_acc_n += len(_vs)
+                                    _pr = (sum(_vs) / len(_vs)) if _vs else 0.0
+                                    if _pr >= 1.0:
+                                        _dyn_full_allcorrect += 1
+                                    elif _pr <= 0.0:
+                                        _dyn_full_allwrong += 1
+                                    else:
+                                        _dyn_full_mixed += 1
+                                _prompt_bsz = self.config.data.train_batch_size
+                                _dyn_ready = _has_complete_groups(_dyn_accum, _prompt_bsz)
+                                metrics["dyn_sampling/kept_groups_this_round"] = len(_kept_uids)
+                                metrics["dyn_sampling/total_groups_this_round"] = len(_uid2vals)
+                                metrics["dyn_sampling/num_gen_batches"] = _dyn_num_gen
+                                if not _dyn_ready:
+                                    if _dyn_max_gen <= 0 or _dyn_num_gen < _dyn_max_gen:
+                                        print(
+                                            f"[dyn-sampling] kept {_dyn_num_prompt} prompts but the "
+                                            f"required batch/quota of {_prompt_bsz} is not ready "
+                                            f"(gen_round {_dyn_num_gen}); generating more..."
+                                        )
+                                        continue
+                                    print(
+                                        f"[dyn-sampling] max_num_gen_batches={_dyn_max_gen} reached with "
+                                        f"{_dyn_num_prompt} informative prompts but without a complete "
+                                        f"batch/domain quota of {_prompt_bsz}; "
+                                        f"falling back to a full unfiltered batch this step."
+                                    )
+                                    batch = _take_complete_groups(batch, _prompt_bsz)
+                                else:
+                                    batch = _take_complete_groups(_dyn_accum, _prompt_bsz)
+                                # === honest observation打点: true acc / difficulty / truncation ===
+                                if _dyn_full_acc_n > 0:
+                                    metrics["acc/gen_full"] = _dyn_full_acc_sum / _dyn_full_acc_n
+                                    _gt = _dyn_full_allcorrect + _dyn_full_allwrong + _dyn_full_mixed
+                                    metrics["dyn_sampling/total_gen_groups"] = _gt
+                                    metrics["dyn_sampling/frac_all_correct"] = _dyn_full_allcorrect / max(_gt, 1)
+                                    metrics["dyn_sampling/frac_all_wrong"] = _dyn_full_allwrong / max(_gt, 1)
+                                    metrics["dyn_sampling/frac_mixed"] = _dyn_full_mixed / max(_gt, 1)
+                                try:
+                                    _rm = batch.batch["response_mask"]
+                                    _rl = _rm.sum(dim=-1).float()
+                                    _full = (_rl == _rm.shape[1])
+                                    metrics["trunc/rate"] = _full.float().mean().item()
+                                    metrics["resp_len/p50"] = _rl.median().item()
+                                    metrics["resp_len/p95"] = torch.quantile(_rl, 0.95).item()
+                                    _accv = batch.non_tensor_batch.get("acc", None)
+                                    if _accv is not None:
+                                        _accnp = np.array([_dyn_metric_float(v) for v in _accv])
+                                        _fnp = _full.cpu().numpy().astype(bool)
+                                        metrics["acc/kept"] = float(_accnp.mean())
+                                        if _fnp.any():
+                                            metrics["trunc/acc_truncated"] = float(_accnp[_fnp].mean())
+                                        if (~_fnp).any():
+                                            metrics["trunc/acc_nontrunc"] = float(_accnp[~_fnp].mean())
+                                except Exception as _e:
+                                    print(f"[obs-metrics] skipped: {_e}")
+                                _dyn_accum = None
+                                _dyn_num_prompt = 0
+                                _dyn_num_gen = 0
+                                _dyn_full_acc_sum = 0.0
+                                _dyn_full_acc_n = 0
+                                _dyn_full_allcorrect = 0
+                                _dyn_full_allwrong = 0
+                                _dyn_full_mixed = 0
+                                # re-balance the assembled training batch + refresh token count
+                                if self.config.trainer.balance_batch:
+                                    self._balance_batch(batch, metrics=metrics)
+                                batch.meta_info["global_token_num"] = torch.sum(
+                                    batch.batch["attention_mask"], dim=-1
+                                ).tolist()
+
+                            # Compute rollout correction weights centrally (once per batch)
+                            # This corrects for off-policy issues (policy mismatch, model staleness, etc.)
+                            # Also computes off-policy diagnostic metrics (KL, PPL, etc.)
+                            if rollout_corr_config is not None and "rollout_log_probs" in batch.batch:
+                                batch, is_metrics = compute_rollout_correction_and_add_to_batch(batch, rollout_corr_config)
+                                # IS and off-policy metrics already have rollout_corr/ prefix
+                                metrics.update(is_metrics)
+
+                            # compute advantages, executed on the driver process
+                            norm_adv_by_std_in_grpo = self.config.algorithm.get(
+                                "norm_adv_by_std_in_grpo", True
+                            )  # GRPO adv normalization factor
+
+                            batch = compute_advantage(
+                                batch,
+                                adv_estimator=self.config.algorithm.adv_estimator,
+                                gamma=self.config.algorithm.gamma,
+                                lam=self.config.algorithm.lam,
+                                num_repeat=self.config.actor_rollout_ref.rollout.n,
+                                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                                mask_truncated_samples=self.config.algorithm.get("mask_truncated_samples", False),
+                                clip_advantages=self.config.algorithm.get("clip_advantages", False),
+                                config=self.config.algorithm,
+                                overlong_filter=self.config.algorithm.get("overlong_filter", False),
+                            )
  
 
-                        # Large-batch mode: the top-k diagnostics below read a strided row sample of `batch`
-                        # (views), so their [rows, T, K] temporaries on the driver are 1/stride of the full
-                        # batch's (~16 GB at 1024 x 16K x top-16, the host peak of the step). `batch` is restored
-                        # right after the block.
-                        full_batch = batch
-                        topk_analysis_rows = None
-                        if self.large_batch:
-                            stride = _topk_analysis_stride(len(batch))
-                            if stride > 1:
-                                batch = full_batch[::stride]
-                                topk_analysis_rows = len(batch)
-                                metrics["mt_opd/topk_analysis_rows"] = topk_analysis_rows
+                            # Large-batch mode: the top-k diagnostics below read a strided row sample of `batch`
+                            # (views), so their [rows, T, K] temporaries on the driver are 1/stride of the full
+                            # batch's (~16 GB at 1024 x 16K x top-16, the host peak of the step). `batch` is restored
+                            # right after the block.
+                            full_batch = batch
+                            topk_analysis_rows = None
+                            if self.large_batch:
+                                stride = _topk_analysis_stride(len(batch))
+                                if stride > 1:
+                                    batch = full_batch[::stride]
+                                    topk_analysis_rows = len(batch)
+                                    metrics["mt_opd/topk_analysis_rows"] = topk_analysis_rows
 
-                        # --- Top-K Metrics Analysis (Chunked) ---
-                        if "overlap_mask" in batch.batch.keys() and "advantages" in batch.batch.keys():
-                            try:
-                                overlap_mask = batch.batch["overlap_mask"].float() # (BS, SeqLen, K)
-                                advantages = batch.batch["advantages"] # (BS, SeqLen, K) or (BS, SeqLen, 2K) for union
+                            # --- Top-K Metrics Analysis (Chunked) ---
+                            if "overlap_mask" in batch.batch.keys() and "advantages" in batch.batch.keys():
+                                try:
+                                    overlap_mask = batch.batch["overlap_mask"].float() # (BS, SeqLen, K)
+                                    advantages = batch.batch["advantages"] # (BS, SeqLen, K) or (BS, SeqLen, 2K) for union
                                 
-                                response_mask = batch.batch["response_mask"] # (BS, SeqLen)
-                                max_len = response_mask.shape[-1]
-                                top_k = batch.meta_info.get("log_prob_top_k", 0)
-                                strategy = batch.meta_info.get("top_k_strategy", "only_stu")
+                                    response_mask = batch.batch["response_mask"] # (BS, SeqLen)
+                                    max_len = response_mask.shape[-1]
+                                    top_k = batch.meta_info.get("log_prob_top_k", 0)
+                                    strategy = batch.meta_info.get("top_k_strategy", "only_stu")
                                 
-                                # For union strategy, get teacher_in_student mask
-                                teacher_in_student_mask = batch.batch.get("teacher_in_student_mask", None) # (BS, SeqLen, K) or None
+                                    # For union strategy, get teacher_in_student mask
+                                    teacher_in_student_mask = batch.batch.get("teacher_in_student_mask", None) # (BS, SeqLen, K) or None
                                 
-                                # Get log probs for p_sum metrics (student and teacher probabilities)
-                                student_log_probs = batch.batch.get("student_top_k_log_probs", None)  # (BS, SeqLen, K)
-                                teacher_on_stu_log_probs = batch.batch.get("teacher_on_student_log_probs", None)  # (BS, SeqLen, K)
-                                teacher_log_probs = batch.batch.get("teacher_top_k_log_probs", None)  # (BS, SeqLen, K)
-                                student_on_tch_log_probs = batch.batch.get("student_log_probs_on_teacher_ids", None)  # (BS, SeqLen, K)
+                                    # Get log probs for p_sum metrics (student and teacher probabilities)
+                                    student_log_probs = batch.batch.get("student_top_k_log_probs", None)  # (BS, SeqLen, K)
+                                    teacher_on_stu_log_probs = batch.batch.get("teacher_on_student_log_probs", None)  # (BS, SeqLen, K)
+                                    teacher_log_probs = batch.batch.get("teacher_top_k_log_probs", None)  # (BS, SeqLen, K)
+                                    student_on_tch_log_probs = batch.batch.get("student_log_probs_on_teacher_ids", None)  # (BS, SeqLen, K)
 
-                                if top_k > 0 and advantages.dim() == 3:
-                                    adv_k = advantages.shape[-1]  # K or 2K
-                                    is_union = (strategy == "union" or strategy == "union-intersection") and (adv_k == 2 * top_k)
+                                    if top_k > 0 and advantages.dim() == 3:
+                                        adv_k = advantages.shape[-1]  # K or 2K
+                                        is_union = (strategy == "union" or strategy == "union-intersection") and (adv_k == 2 * top_k)
                                     
-                                    # --- Global Metrics ---
-                                    # Expand response mask to match advantages shape
-                                    global_valid_mask_float = response_mask.unsqueeze(-1).expand(advantages.shape[0], advantages.shape[1], adv_k).float()
-                                    global_valid_mask_bool = global_valid_mask_float > 0.5
+                                        # --- Global Metrics ---
+                                        # Expand response mask to match advantages shape
+                                        global_valid_mask_float = response_mask.unsqueeze(-1).expand(advantages.shape[0], advantages.shape[1], adv_k).float()
+                                        global_valid_mask_bool = global_valid_mask_float > 0.5
                                     
-                                    if is_union:
-                                        # For union: front K is student, back K is teacher
-                                        # overlap_mask: (B, T, K) - student id in teacher top k
-                                        # teacher_in_student_mask: (B, T, K) - teacher id in student top k
+                                        if is_union:
+                                            # For union: front K is student, back K is teacher
+                                            # overlap_mask: (B, T, K) - student id in teacher top k
+                                            # teacher_in_student_mask: (B, T, K) - teacher id in student top k
                                         
-                                        student_overlap = overlap_mask # (B, T, K)
-                                        teacher_overlap = teacher_in_student_mask if teacher_in_student_mask is not None else torch.zeros_like(overlap_mask)
+                                            student_overlap = overlap_mask # (B, T, K)
+                                            teacher_overlap = teacher_in_student_mask if teacher_in_student_mask is not None else torch.zeros_like(overlap_mask)
                                         
-                                        # Build masks for the full 2K dimension
-                                        # Front K: student top k
-                                        #   - intersection: student_overlap > 0.5
-                                        #   - only_stu: student_overlap < 0.5
-                                        # Back K: teacher top k (only valid if not duplicate, i.e., ~teacher_overlap)
-                                        #   - only_tch: ~teacher_overlap (teacher not in student)
-                                        #   - (intersection on teacher side would be duplicate, already masked)
+                                            # Build masks for the full 2K dimension
+                                            # Front K: student top k
+                                            #   - intersection: student_overlap > 0.5
+                                            #   - only_stu: student_overlap < 0.5
+                                            # Back K: teacher top k (only valid if not duplicate, i.e., ~teacher_overlap)
+                                            #   - only_tch: ~teacher_overlap (teacher not in student)
+                                            #   - (intersection on teacher side would be duplicate, already masked)
                                         
-                                        student_adv = advantages[:, :, :top_k] # (B, T, K)
-                                        teacher_adv = advantages[:, :, top_k:] # (B, T, K)
+                                            student_adv = advantages[:, :, :top_k] # (B, T, K)
+                                            teacher_adv = advantages[:, :, top_k:] # (B, T, K)
                                         
-                                        student_valid = response_mask.unsqueeze(-1).expand_as(student_overlap).bool()
-                                        teacher_valid = response_mask.unsqueeze(-1).expand_as(teacher_overlap).bool()
+                                            student_valid = response_mask.unsqueeze(-1).expand_as(student_overlap).bool()
+                                            teacher_valid = response_mask.unsqueeze(-1).expand_as(teacher_overlap).bool()
                                         
-                                        # 1. Global Overlap Ratio (student side only for consistency)
-                                        total_valid_k = student_valid.float().sum()
-                                        total_overlap_k = (student_overlap * student_valid.float()).sum()
+                                            # 1. Global Overlap Ratio (student side only for consistency)
+                                            total_valid_k = student_valid.float().sum()
+                                            total_overlap_k = (student_overlap * student_valid.float()).sum()
                                         
-                                        if total_valid_k > 0:
-                                            metrics["val-topk/overlap_ratio"] = (total_overlap_k / total_valid_k).item()
+                                            if total_valid_k > 0:
+                                                metrics["val-topk/overlap_ratio"] = (total_overlap_k / total_valid_k).item()
                                         
-                                        # 2. Intersection Advantage (student tokens in teacher top k)
-                                        mask_inter = (student_overlap > 0.5) & student_valid
-                                        if mask_inter.any():
-                                            avg_adv_inter = student_adv[mask_inter].mean()
-                                            metrics["val-topk/adv_intersection"] = avg_adv_inter.item()
+                                            # 2. Intersection Advantage (student tokens in teacher top k)
+                                            mask_inter = (student_overlap > 0.5) & student_valid
+                                            if mask_inter.any():
+                                                avg_adv_inter = student_adv[mask_inter].mean()
+                                                metrics["val-topk/adv_intersection"] = avg_adv_inter.item()
                                             
-                                            # Compute p metrics for intersection (union strategy)
-                                            if student_log_probs is not None and teacher_on_stu_log_probs is not None:
-                                                student_p = torch.exp(student_log_probs)  # (B, T, K)
-                                                teacher_p = torch.exp(teacher_on_stu_log_probs)  # (B, T, K)
-                                                inter_positions = mask_inter.any(dim=-1)  # (B, T)
-                                                
-                                                # p_sum metrics
-                                                student_p_masked = torch.where(mask_inter, student_p, torch.zeros_like(student_p))
-                                                teacher_p_masked = torch.where(mask_inter, teacher_p, torch.zeros_like(teacher_p))
-                                                student_p_sum = student_p_masked.sum(dim=-1)
-                                                teacher_p_sum = teacher_p_masked.sum(dim=-1)
-                                                metrics["val-topk/student_p_sum_intersection"] = student_p_sum[inter_positions].mean().item()
-                                                metrics["val-topk/teacher_p_sum_intersection"] = teacher_p_sum[inter_positions].mean().item()
-                                                
-                                                # max_p metrics
-                                                student_p_for_max = torch.where(mask_inter, student_p, torch.full_like(student_p, float('-inf')))
-                                                teacher_p_for_max = torch.where(mask_inter, teacher_p, torch.full_like(teacher_p, float('-inf')))
-                                                max_stu_idx = student_p_for_max.argmax(dim=-1)
-                                                max_tch_idx = teacher_p_for_max.argmax(dim=-1)
-                                                
-                                                max_stu_p = student_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                tch_p_at_max_stu = teacher_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                adv_at_max_stu = student_adv.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                max_tch_p = teacher_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                stu_p_at_max_tch = student_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                adv_at_max_tch = student_adv.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                
-                                                metrics["val-topk/max_student_p_intersection"] = max_stu_p[inter_positions].mean().item()
-                                                metrics["val-topk/teacher_p_at_max_student_intersection"] = tch_p_at_max_stu[inter_positions].mean().item()
-                                                metrics["val-topk/adv_at_max_student_intersection"] = adv_at_max_stu[inter_positions].mean().item()
-                                                metrics["val-topk/max_teacher_p_intersection"] = max_tch_p[inter_positions].mean().item()
-                                                metrics["val-topk/student_p_at_max_teacher_intersection"] = stu_p_at_max_tch[inter_positions].mean().item()
-                                                metrics["val-topk/adv_at_max_teacher_intersection"] = adv_at_max_tch[inter_positions].mean().item()
-                                                
-                                                # max/min adv metrics
-                                                adv_for_max = torch.where(mask_inter, student_adv, torch.full_like(student_adv, float('-inf')))
-                                                adv_for_min = torch.where(mask_inter, student_adv, torch.full_like(student_adv, float('inf')))
-                                                max_adv_idx = adv_for_max.argmax(dim=-1)
-                                                min_adv_idx = adv_for_min.argmin(dim=-1)
-                                                
-                                                max_adv = student_adv.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                stu_p_at_max_adv = student_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                tch_p_at_max_adv = teacher_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                min_adv = student_adv.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                stu_p_at_min_adv = student_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                tch_p_at_min_adv = teacher_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                
-                                                metrics["val-extrema/max_adv_intersection"] = max_adv[inter_positions].mean().item()
-                                                metrics["val-extrema/student_p_at_max_adv_intersection"] = stu_p_at_max_adv[inter_positions].mean().item()
-                                                metrics["val-extrema/teacher_p_at_max_adv_intersection"] = tch_p_at_max_adv[inter_positions].mean().item()
-                                                metrics["val-extrema/min_adv_intersection"] = min_adv[inter_positions].mean().item()
-                                                metrics["val-extrema/student_p_at_min_adv_intersection"] = stu_p_at_min_adv[inter_positions].mean().item()
-                                                metrics["val-extrema/teacher_p_at_min_adv_intersection"] = tch_p_at_min_adv[inter_positions].mean().item()
-                                        
-                                        # 3. Only Student Advantage (student tokens NOT in teacher top k)
-                                        mask_only_stu = (student_overlap < 0.5) & student_valid
-                                        if mask_only_stu.any():
-                                            avg_adv_only_stu = student_adv[mask_only_stu].mean()
-                                            metrics["val-topk/adv_only_stu"] = avg_adv_only_stu.item()
-                                            
-                                            # val-extrema metrics for only_stu
-                                            if student_log_probs is not None and teacher_on_stu_log_probs is not None:
-                                                only_stu_positions = mask_only_stu.any(dim=-1)
-                                                adv_for_max = torch.where(mask_only_stu, student_adv, torch.full_like(student_adv, float('-inf')))
-                                                adv_for_min = torch.where(mask_only_stu, student_adv, torch.full_like(student_adv, float('inf')))
-                                                max_adv_idx = adv_for_max.argmax(dim=-1)
-                                                min_adv_idx = adv_for_min.argmin(dim=-1)
-                                                
-                                                max_adv = student_adv.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                stu_p_at_max_adv = student_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                tch_p_at_max_adv = teacher_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                min_adv = student_adv.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                stu_p_at_min_adv = student_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                tch_p_at_min_adv = teacher_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                
-                                                metrics["val-extrema/max_adv_only_stu"] = max_adv[only_stu_positions].mean().item()
-                                                metrics["val-extrema/student_p_at_max_adv_only_stu"] = stu_p_at_max_adv[only_stu_positions].mean().item()
-                                                metrics["val-extrema/teacher_p_at_max_adv_only_stu"] = tch_p_at_max_adv[only_stu_positions].mean().item()
-                                                metrics["val-extrema/min_adv_only_stu"] = min_adv[only_stu_positions].mean().item()
-                                                metrics["val-extrema/student_p_at_min_adv_only_stu"] = stu_p_at_min_adv[only_stu_positions].mean().item()
-                                                metrics["val-extrema/teacher_p_at_min_adv_only_stu"] = tch_p_at_min_adv[only_stu_positions].mean().item()
-                                        
-                                        # 4. Only Teacher Advantage (teacher tokens NOT in student top k)
-                                        # These are the valid teacher tokens (not duplicated)
-                                        mask_only_tch = (teacher_overlap < 0.5) & teacher_valid
-                                        if mask_only_tch.any():
-                                            avg_adv_only_tch = teacher_adv[mask_only_tch].mean()
-                                            metrics["val-topk/adv_only_tch"] = avg_adv_only_tch.item()
-                                            
-                                            # val-extrema metrics for only_tch
-                                            # For teacher tokens, we use teacher_adv and corresponding probabilities
-                                            if teacher_log_probs is not None and student_on_tch_log_probs is not None:
-                                                only_tch_positions = mask_only_tch.any(dim=-1)
-                                                teacher_p_tch = torch.exp(teacher_log_probs)  # (B, T, K)
-                                                student_p_tch = torch.exp(student_on_tch_log_probs)  # (B, T, K)
-                                                
-                                                adv_for_max = torch.where(mask_only_tch, teacher_adv, torch.full_like(teacher_adv, float('-inf')))
-                                                adv_for_min = torch.where(mask_only_tch, teacher_adv, torch.full_like(teacher_adv, float('inf')))
-                                                max_adv_idx = adv_for_max.argmax(dim=-1)
-                                                min_adv_idx = adv_for_min.argmin(dim=-1)
-                                                
-                                                max_adv = teacher_adv.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                stu_p_at_max_adv = student_p_tch.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                tch_p_at_max_adv = teacher_p_tch.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                min_adv = teacher_adv.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                stu_p_at_min_adv = student_p_tch.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                tch_p_at_min_adv = teacher_p_tch.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                
-                                                metrics["val-extrema/max_adv_only_tch"] = max_adv[only_tch_positions].mean().item()
-                                                metrics["val-extrema/student_p_at_max_adv_only_tch"] = stu_p_at_max_adv[only_tch_positions].mean().item()
-                                                metrics["val-extrema/teacher_p_at_max_adv_only_tch"] = tch_p_at_max_adv[only_tch_positions].mean().item()
-                                                metrics["val-extrema/min_adv_only_tch"] = min_adv[only_tch_positions].mean().item()
-                                                metrics["val-extrema/student_p_at_min_adv_only_tch"] = stu_p_at_min_adv[only_tch_positions].mean().item()
-                                                metrics["val-extrema/teacher_p_at_min_adv_only_tch"] = tch_p_at_min_adv[only_tch_positions].mean().item()
-                                        
-                                        # --- Chunk-level metrics for union ---
-                                        chunk_size = 1024
-                                        for start_idx in range(0, max_len, chunk_size):
-                                            end_idx = min(start_idx + chunk_size, max_len)
-                                            chunk_key = f"{start_idx}_{end_idx}"
-                                            
-                                            chunk_response_mask = response_mask[:, start_idx:end_idx].bool()
-                                            chunk_student_overlap = student_overlap[:, start_idx:end_idx]
-                                            chunk_teacher_overlap = teacher_overlap[:, start_idx:end_idx]
-                                            chunk_student_adv = student_adv[:, start_idx:end_idx]
-                                            chunk_teacher_adv = teacher_adv[:, start_idx:end_idx]
-                                            
-                                            if not chunk_response_mask.any():
-                                                continue
-                                            
-                                            chunk_student_valid = chunk_response_mask.unsqueeze(-1).expand_as(chunk_student_overlap)
-                                            chunk_teacher_valid = chunk_response_mask.unsqueeze(-1).expand_as(chunk_teacher_overlap)
-                                            
-                                            # Overlap Ratio
-                                            total_valid = chunk_student_valid.float().sum()
-                                            total_overlap = (chunk_student_overlap * chunk_student_valid.float()).sum()
-                                            if total_valid > 0:
-                                                metrics[f"val-topk/overlap_ratio_chunk_{chunk_key}"] = (total_overlap / total_valid).item()
-                                            
-                                            # Intersection
-                                            mask_inter_c = (chunk_student_overlap > 0.5) & chunk_student_valid
-                                            if mask_inter_c.any():
-                                                metrics[f"val-topk/adv_intersection_chunk_{chunk_key}"] = chunk_student_adv[mask_inter_c].mean().item()
-                                                
-                                                # Compute p metrics for intersection chunk (union strategy)
+                                                # Compute p metrics for intersection (union strategy)
                                                 if student_log_probs is not None and teacher_on_stu_log_probs is not None:
-                                                    chunk_student_lp = student_log_probs[:, start_idx:end_idx]
-                                                    chunk_teacher_lp = teacher_on_stu_log_probs[:, start_idx:end_idx]
-                                                    student_p_c = torch.exp(chunk_student_lp)
-                                                    teacher_p_c = torch.exp(chunk_teacher_lp)
-                                                    inter_pos_c = mask_inter_c.any(dim=-1)
-                                                    
+                                                    student_p = torch.exp(student_log_probs)  # (B, T, K)
+                                                    teacher_p = torch.exp(teacher_on_stu_log_probs)  # (B, T, K)
+                                                    inter_positions = mask_inter.any(dim=-1)  # (B, T)
+                                                
                                                     # p_sum metrics
-                                                    student_p_masked_c = torch.where(mask_inter_c, student_p_c, torch.zeros_like(student_p_c))
-                                                    teacher_p_masked_c = torch.where(mask_inter_c, teacher_p_c, torch.zeros_like(teacher_p_c))
-                                                    metrics[f"val-topk/student_p_sum_intersection_chunk_{chunk_key}"] = student_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
-                                                    metrics[f"val-topk/teacher_p_sum_intersection_chunk_{chunk_key}"] = teacher_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
-                                                    
+                                                    student_p_masked = torch.where(mask_inter, student_p, torch.zeros_like(student_p))
+                                                    teacher_p_masked = torch.where(mask_inter, teacher_p, torch.zeros_like(teacher_p))
+                                                    student_p_sum = student_p_masked.sum(dim=-1)
+                                                    teacher_p_sum = teacher_p_masked.sum(dim=-1)
+                                                    metrics["val-topk/student_p_sum_intersection"] = student_p_sum[inter_positions].mean().item()
+                                                    metrics["val-topk/teacher_p_sum_intersection"] = teacher_p_sum[inter_positions].mean().item()
+                                                
                                                     # max_p metrics
-                                                    student_p_for_max_c = torch.where(mask_inter_c, student_p_c, torch.full_like(student_p_c, float('-inf')))
-                                                    teacher_p_for_max_c = torch.where(mask_inter_c, teacher_p_c, torch.full_like(teacher_p_c, float('-inf')))
-                                                    max_stu_idx_c = student_p_for_max_c.argmax(dim=-1)
-                                                    max_tch_idx_c = teacher_p_for_max_c.argmax(dim=-1)
-                                                    
-                                                    max_stu_p_c = student_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_max_stu_c = teacher_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    adv_at_max_stu_c = chunk_student_adv.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    max_tch_p_c = teacher_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_max_tch_c = student_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    adv_at_max_tch_c = chunk_student_adv.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    
-                                                    metrics[f"val-topk/max_student_p_intersection_chunk_{chunk_key}"] = max_stu_p_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-topk/teacher_p_at_max_student_intersection_chunk_{chunk_key}"] = tch_p_at_max_stu_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-topk/adv_at_max_student_intersection_chunk_{chunk_key}"] = adv_at_max_stu_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-topk/max_teacher_p_intersection_chunk_{chunk_key}"] = max_tch_p_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-topk/student_p_at_max_teacher_intersection_chunk_{chunk_key}"] = stu_p_at_max_tch_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-topk/adv_at_max_teacher_intersection_chunk_{chunk_key}"] = adv_at_max_tch_c[inter_pos_c].mean().item()
-                                                    
+                                                    student_p_for_max = torch.where(mask_inter, student_p, torch.full_like(student_p, float('-inf')))
+                                                    teacher_p_for_max = torch.where(mask_inter, teacher_p, torch.full_like(teacher_p, float('-inf')))
+                                                    max_stu_idx = student_p_for_max.argmax(dim=-1)
+                                                    max_tch_idx = teacher_p_for_max.argmax(dim=-1)
+                                                
+                                                    max_stu_p = student_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                    tch_p_at_max_stu = teacher_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                    adv_at_max_stu = student_adv.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                    max_tch_p = teacher_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                    stu_p_at_max_tch = student_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                    adv_at_max_tch = student_adv.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                
+                                                    metrics["val-topk/max_student_p_intersection"] = max_stu_p[inter_positions].mean().item()
+                                                    metrics["val-topk/teacher_p_at_max_student_intersection"] = tch_p_at_max_stu[inter_positions].mean().item()
+                                                    metrics["val-topk/adv_at_max_student_intersection"] = adv_at_max_stu[inter_positions].mean().item()
+                                                    metrics["val-topk/max_teacher_p_intersection"] = max_tch_p[inter_positions].mean().item()
+                                                    metrics["val-topk/student_p_at_max_teacher_intersection"] = stu_p_at_max_tch[inter_positions].mean().item()
+                                                    metrics["val-topk/adv_at_max_teacher_intersection"] = adv_at_max_tch[inter_positions].mean().item()
+                                                
                                                     # max/min adv metrics
-                                                    adv_for_max_c = torch.where(mask_inter_c, chunk_student_adv, torch.full_like(chunk_student_adv, float('-inf')))
-                                                    adv_for_min_c = torch.where(mask_inter_c, chunk_student_adv, torch.full_like(chunk_student_adv, float('inf')))
-                                                    max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
-                                                    min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
-                                                    
-                                                    max_adv_c = chunk_student_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_max_adv_c = student_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_max_adv_c = teacher_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    min_adv_c = chunk_student_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_min_adv_c = student_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_min_adv_c = teacher_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    
-                                                    metrics[f"val-extrema/max_adv_intersection_chunk_{chunk_key}"] = max_adv_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-extrema/student_p_at_max_adv_intersection_chunk_{chunk_key}"] = stu_p_at_max_adv_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-extrema/teacher_p_at_max_adv_intersection_chunk_{chunk_key}"] = tch_p_at_max_adv_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-extrema/min_adv_intersection_chunk_{chunk_key}"] = min_adv_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-extrema/student_p_at_min_adv_intersection_chunk_{chunk_key}"] = stu_p_at_min_adv_c[inter_pos_c].mean().item()
-                                                    metrics[f"val-extrema/teacher_p_at_min_adv_intersection_chunk_{chunk_key}"] = tch_p_at_min_adv_c[inter_pos_c].mean().item()
-                                            
-                                            # Only Student
-                                            mask_only_stu_c = (chunk_student_overlap < 0.5) & chunk_student_valid
-                                            if mask_only_stu_c.any():
-                                                metrics[f"val-topk/adv_only_stu_chunk_{chunk_key}"] = chunk_student_adv[mask_only_stu_c].mean().item()
+                                                    adv_for_max = torch.where(mask_inter, student_adv, torch.full_like(student_adv, float('-inf')))
+                                                    adv_for_min = torch.where(mask_inter, student_adv, torch.full_like(student_adv, float('inf')))
+                                                    max_adv_idx = adv_for_max.argmax(dim=-1)
+                                                    min_adv_idx = adv_for_min.argmin(dim=-1)
                                                 
-                                                # val-extrema metrics for only_stu chunk
+                                                    max_adv = student_adv.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    stu_p_at_max_adv = student_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    tch_p_at_max_adv = teacher_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    min_adv = student_adv.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    stu_p_at_min_adv = student_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    tch_p_at_min_adv = teacher_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                
+                                                    metrics["val-extrema/max_adv_intersection"] = max_adv[inter_positions].mean().item()
+                                                    metrics["val-extrema/student_p_at_max_adv_intersection"] = stu_p_at_max_adv[inter_positions].mean().item()
+                                                    metrics["val-extrema/teacher_p_at_max_adv_intersection"] = tch_p_at_max_adv[inter_positions].mean().item()
+                                                    metrics["val-extrema/min_adv_intersection"] = min_adv[inter_positions].mean().item()
+                                                    metrics["val-extrema/student_p_at_min_adv_intersection"] = stu_p_at_min_adv[inter_positions].mean().item()
+                                                    metrics["val-extrema/teacher_p_at_min_adv_intersection"] = tch_p_at_min_adv[inter_positions].mean().item()
+                                        
+                                            # 3. Only Student Advantage (student tokens NOT in teacher top k)
+                                            mask_only_stu = (student_overlap < 0.5) & student_valid
+                                            if mask_only_stu.any():
+                                                avg_adv_only_stu = student_adv[mask_only_stu].mean()
+                                                metrics["val-topk/adv_only_stu"] = avg_adv_only_stu.item()
+                                            
+                                                # val-extrema metrics for only_stu
                                                 if student_log_probs is not None and teacher_on_stu_log_probs is not None:
-                                                    only_stu_pos_c = mask_only_stu_c.any(dim=-1)
-                                                    adv_for_max_c = torch.where(mask_only_stu_c, chunk_student_adv, torch.full_like(chunk_student_adv, float('-inf')))
-                                                    adv_for_min_c = torch.where(mask_only_stu_c, chunk_student_adv, torch.full_like(chunk_student_adv, float('inf')))
-                                                    max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
-                                                    min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
-                                                    
-                                                    max_adv_c = chunk_student_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_max_adv_c = student_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_max_adv_c = teacher_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    min_adv_c = chunk_student_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_min_adv_c = student_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_min_adv_c = teacher_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    
-                                                    metrics[f"val-extrema/max_adv_only_stu_chunk_{chunk_key}"] = max_adv_c[only_stu_pos_c].mean().item()
-                                                    metrics[f"val-extrema/student_p_at_max_adv_only_stu_chunk_{chunk_key}"] = stu_p_at_max_adv_c[only_stu_pos_c].mean().item()
-                                                    metrics[f"val-extrema/teacher_p_at_max_adv_only_stu_chunk_{chunk_key}"] = tch_p_at_max_adv_c[only_stu_pos_c].mean().item()
-                                                    metrics[f"val-extrema/min_adv_only_stu_chunk_{chunk_key}"] = min_adv_c[only_stu_pos_c].mean().item()
-                                                    metrics[f"val-extrema/student_p_at_min_adv_only_stu_chunk_{chunk_key}"] = stu_p_at_min_adv_c[only_stu_pos_c].mean().item()
-                                                    metrics[f"val-extrema/teacher_p_at_min_adv_only_stu_chunk_{chunk_key}"] = tch_p_at_min_adv_c[only_stu_pos_c].mean().item()
-                                            
-                                            # Only Teacher
-                                            mask_only_tch_c = (chunk_teacher_overlap < 0.5) & chunk_teacher_valid
-                                            if mask_only_tch_c.any():
-                                                metrics[f"val-topk/adv_only_tch_chunk_{chunk_key}"] = chunk_teacher_adv[mask_only_tch_c].mean().item()
+                                                    only_stu_positions = mask_only_stu.any(dim=-1)
+                                                    adv_for_max = torch.where(mask_only_stu, student_adv, torch.full_like(student_adv, float('-inf')))
+                                                    adv_for_min = torch.where(mask_only_stu, student_adv, torch.full_like(student_adv, float('inf')))
+                                                    max_adv_idx = adv_for_max.argmax(dim=-1)
+                                                    min_adv_idx = adv_for_min.argmin(dim=-1)
                                                 
-                                                # val-extrema metrics for only_tch chunk
+                                                    max_adv = student_adv.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    stu_p_at_max_adv = student_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    tch_p_at_max_adv = teacher_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    min_adv = student_adv.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    stu_p_at_min_adv = student_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    tch_p_at_min_adv = teacher_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                
+                                                    metrics["val-extrema/max_adv_only_stu"] = max_adv[only_stu_positions].mean().item()
+                                                    metrics["val-extrema/student_p_at_max_adv_only_stu"] = stu_p_at_max_adv[only_stu_positions].mean().item()
+                                                    metrics["val-extrema/teacher_p_at_max_adv_only_stu"] = tch_p_at_max_adv[only_stu_positions].mean().item()
+                                                    metrics["val-extrema/min_adv_only_stu"] = min_adv[only_stu_positions].mean().item()
+                                                    metrics["val-extrema/student_p_at_min_adv_only_stu"] = stu_p_at_min_adv[only_stu_positions].mean().item()
+                                                    metrics["val-extrema/teacher_p_at_min_adv_only_stu"] = tch_p_at_min_adv[only_stu_positions].mean().item()
+                                        
+                                            # 4. Only Teacher Advantage (teacher tokens NOT in student top k)
+                                            # These are the valid teacher tokens (not duplicated)
+                                            mask_only_tch = (teacher_overlap < 0.5) & teacher_valid
+                                            if mask_only_tch.any():
+                                                avg_adv_only_tch = teacher_adv[mask_only_tch].mean()
+                                                metrics["val-topk/adv_only_tch"] = avg_adv_only_tch.item()
+                                            
+                                                # val-extrema metrics for only_tch
+                                                # For teacher tokens, we use teacher_adv and corresponding probabilities
                                                 if teacher_log_probs is not None and student_on_tch_log_probs is not None:
-                                                    only_tch_pos_c = mask_only_tch_c.any(dim=-1)
-                                                    chunk_teacher_lp = teacher_log_probs[:, start_idx:end_idx]
-                                                    chunk_stu_on_tch_lp = student_on_tch_log_probs[:, start_idx:end_idx]
-                                                    teacher_p_tch_c = torch.exp(chunk_teacher_lp)
-                                                    student_p_tch_c = torch.exp(chunk_stu_on_tch_lp)
-                                                    
-                                                    adv_for_max_c = torch.where(mask_only_tch_c, chunk_teacher_adv, torch.full_like(chunk_teacher_adv, float('-inf')))
-                                                    adv_for_min_c = torch.where(mask_only_tch_c, chunk_teacher_adv, torch.full_like(chunk_teacher_adv, float('inf')))
-                                                    max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
-                                                    min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
-                                                    
-                                                    max_adv_c = chunk_teacher_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_max_adv_c = student_p_tch_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_max_adv_c = teacher_p_tch_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    min_adv_c = chunk_teacher_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_min_adv_c = student_p_tch_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_min_adv_c = teacher_p_tch_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                    
-                                                    metrics[f"val-extrema/max_adv_only_tch_chunk_{chunk_key}"] = max_adv_c[only_tch_pos_c].mean().item()
-                                                    metrics[f"val-extrema/student_p_at_max_adv_only_tch_chunk_{chunk_key}"] = stu_p_at_max_adv_c[only_tch_pos_c].mean().item()
-                                                    metrics[f"val-extrema/teacher_p_at_max_adv_only_tch_chunk_{chunk_key}"] = tch_p_at_max_adv_c[only_tch_pos_c].mean().item()
-                                                    metrics[f"val-extrema/min_adv_only_tch_chunk_{chunk_key}"] = min_adv_c[only_tch_pos_c].mean().item()
-                                                    metrics[f"val-extrema/student_p_at_min_adv_only_tch_chunk_{chunk_key}"] = stu_p_at_min_adv_c[only_tch_pos_c].mean().item()
-                                                    metrics[f"val-extrema/teacher_p_at_min_adv_only_tch_chunk_{chunk_key}"] = tch_p_at_min_adv_c[only_tch_pos_c].mean().item()
-                                    
-                                    else:
-                                        # Non-union strategies (only_stu, only_tch, intersection)
-                                        # For only_tch, use teacher_in_student_mask; for others, use overlap_mask
-                                        if strategy == "only_tch" and "teacher_in_student_mask" in batch.batch:
-                                            # For only_tch: advantages are for Teacher top k
-                                            # teacher_in_student_mask: (B, T, K) - Teacher ID in Student top k
-                                            tch_in_stu_mask = batch.batch["teacher_in_student_mask"]
-                                            global_valid_mask_float_k = response_mask.unsqueeze(-1).expand_as(tch_in_stu_mask).float()
-                                            global_valid_mask_bool_k = global_valid_mask_float_k > 0.5
-                                            
-                                            # 1. Global Overlap Ratio (Teacher side)
-                                            global_total_valid_k = global_valid_mask_float_k.sum()
-                                            global_total_overlap_k = (tch_in_stu_mask * global_valid_mask_float_k).sum()
-                                            
-                                            if global_total_valid_k > 0:
-                                                metrics["val-topk/overlap_ratio"] = (global_total_overlap_k / global_total_valid_k).item()
-                                            
-                                            # 2. Intersection Advantage (Teacher tokens in Student top k)
-                                            global_mask_inter = (tch_in_stu_mask > 0.5) & global_valid_mask_bool_k
-                                            if global_mask_inter.any():
-                                                global_avg_adv_inter = advantages[global_mask_inter].mean()
-                                                metrics["val-topk/adv_intersection"] = global_avg_adv_inter.item()
+                                                    only_tch_positions = mask_only_tch.any(dim=-1)
+                                                    teacher_p_tch = torch.exp(teacher_log_probs)  # (B, T, K)
+                                                    student_p_tch = torch.exp(student_on_tch_log_probs)  # (B, T, K)
                                                 
-                                                # Compute p metrics for intersection (only_tch strategy)
-                                                student_on_tch_log_probs = batch.batch.get("student_log_probs_on_teacher_ids", None)
-                                                teacher_top_k_lp = batch.batch.get("teacher_top_k_log_probs", None)
-                                                if student_on_tch_log_probs is not None and teacher_top_k_lp is not None:
-                                                    student_p = torch.exp(student_on_tch_log_probs)
-                                                    teacher_p = torch.exp(teacher_top_k_lp)
-                                                    inter_positions = global_mask_inter.any(dim=-1)
-                                                    
-                                                    # p_sum metrics
-                                                    student_p_masked = torch.where(global_mask_inter, student_p, torch.zeros_like(student_p))
-                                                    teacher_p_masked = torch.where(global_mask_inter, teacher_p, torch.zeros_like(teacher_p))
-                                                    metrics["val-topk/student_p_sum_intersection"] = student_p_masked.sum(dim=-1)[inter_positions].mean().item()
-                                                    metrics["val-topk/teacher_p_sum_intersection"] = teacher_p_masked.sum(dim=-1)[inter_positions].mean().item()
-                                                    
-                                                    # max_p metrics
-                                                    student_p_for_max = torch.where(global_mask_inter, student_p, torch.full_like(student_p, float('-inf')))
-                                                    teacher_p_for_max = torch.where(global_mask_inter, teacher_p, torch.full_like(teacher_p, float('-inf')))
-                                                    max_stu_idx = student_p_for_max.argmax(dim=-1)
-                                                    max_tch_idx = teacher_p_for_max.argmax(dim=-1)
-                                                    
-                                                    max_stu_p = student_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_max_stu = teacher_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                    adv_at_max_stu = advantages.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                    max_tch_p = teacher_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_max_tch = student_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                    adv_at_max_tch = advantages.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                    
-                                                    metrics["val-topk/max_student_p_intersection"] = max_stu_p[inter_positions].mean().item()
-                                                    metrics["val-topk/teacher_p_at_max_student_intersection"] = tch_p_at_max_stu[inter_positions].mean().item()
-                                                    metrics["val-topk/adv_at_max_student_intersection"] = adv_at_max_stu[inter_positions].mean().item()
-                                                    metrics["val-topk/max_teacher_p_intersection"] = max_tch_p[inter_positions].mean().item()
-                                                    metrics["val-topk/student_p_at_max_teacher_intersection"] = stu_p_at_max_tch[inter_positions].mean().item()
-                                                    metrics["val-topk/adv_at_max_teacher_intersection"] = adv_at_max_tch[inter_positions].mean().item()
-                                                    
-                                                    # max/min adv metrics
-                                                    adv_for_max = torch.where(global_mask_inter, advantages, torch.full_like(advantages, float('-inf')))
-                                                    adv_for_min = torch.where(global_mask_inter, advantages, torch.full_like(advantages, float('inf')))
+                                                    adv_for_max = torch.where(mask_only_tch, teacher_adv, torch.full_like(teacher_adv, float('-inf')))
+                                                    adv_for_min = torch.where(mask_only_tch, teacher_adv, torch.full_like(teacher_adv, float('inf')))
                                                     max_adv_idx = adv_for_max.argmax(dim=-1)
                                                     min_adv_idx = adv_for_min.argmin(dim=-1)
-                                                    
-                                                    max_adv = advantages.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_max_adv = student_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_max_adv = teacher_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    min_adv = advantages.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_min_adv = student_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_min_adv = teacher_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    
-                                                    metrics["val-extrema/max_adv_intersection"] = max_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/student_p_at_max_adv_intersection"] = stu_p_at_max_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/teacher_p_at_max_adv_intersection"] = tch_p_at_max_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/min_adv_intersection"] = min_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/student_p_at_min_adv_intersection"] = stu_p_at_min_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/teacher_p_at_min_adv_intersection"] = tch_p_at_min_adv[inter_positions].mean().item()
                                                 
-                                            # 3. Only Teacher Advantage (Teacher tokens NOT in Student top k)
-                                            global_mask_only_tch = (tch_in_stu_mask < 0.5) & global_valid_mask_bool_k
-                                            if global_mask_only_tch.any():
-                                                global_avg_adv_only_tch = advantages[global_mask_only_tch].mean()
-                                                metrics["val-topk/adv_only_tch"] = global_avg_adv_only_tch.item()
-
+                                                    max_adv = teacher_adv.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    stu_p_at_max_adv = student_p_tch.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    tch_p_at_max_adv = teacher_p_tch.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    min_adv = teacher_adv.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    stu_p_at_min_adv = student_p_tch.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    tch_p_at_min_adv = teacher_p_tch.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                
+                                                    metrics["val-extrema/max_adv_only_tch"] = max_adv[only_tch_positions].mean().item()
+                                                    metrics["val-extrema/student_p_at_max_adv_only_tch"] = stu_p_at_max_adv[only_tch_positions].mean().item()
+                                                    metrics["val-extrema/teacher_p_at_max_adv_only_tch"] = tch_p_at_max_adv[only_tch_positions].mean().item()
+                                                    metrics["val-extrema/min_adv_only_tch"] = min_adv[only_tch_positions].mean().item()
+                                                    metrics["val-extrema/student_p_at_min_adv_only_tch"] = stu_p_at_min_adv[only_tch_positions].mean().item()
+                                                    metrics["val-extrema/teacher_p_at_min_adv_only_tch"] = tch_p_at_min_adv[only_tch_positions].mean().item()
+                                        
+                                            # --- Chunk-level metrics for union ---
                                             chunk_size = 1024
                                             for start_idx in range(0, max_len, chunk_size):
                                                 end_idx = min(start_idx + chunk_size, max_len)
                                                 chunk_key = f"{start_idx}_{end_idx}"
-                                                
+                                            
                                                 chunk_response_mask = response_mask[:, start_idx:end_idx].bool()
-                                                chunk_tch_in_stu = tch_in_stu_mask[:, start_idx:end_idx]
-                                                chunk_adv = advantages[:, start_idx:end_idx]
-                                                
+                                                chunk_student_overlap = student_overlap[:, start_idx:end_idx]
+                                                chunk_teacher_overlap = teacher_overlap[:, start_idx:end_idx]
+                                                chunk_student_adv = student_adv[:, start_idx:end_idx]
+                                                chunk_teacher_adv = teacher_adv[:, start_idx:end_idx]
+                                            
                                                 if not chunk_response_mask.any():
                                                     continue
-                                                
-                                                chunk_valid_mask = chunk_response_mask.unsqueeze(-1).expand_as(chunk_tch_in_stu)
-                                                
+                                            
+                                                chunk_student_valid = chunk_response_mask.unsqueeze(-1).expand_as(chunk_student_overlap)
+                                                chunk_teacher_valid = chunk_response_mask.unsqueeze(-1).expand_as(chunk_teacher_overlap)
+                                            
                                                 # Overlap Ratio
-                                                total_valid_k = chunk_valid_mask.sum()
-                                                total_overlap_k = (chunk_tch_in_stu * chunk_valid_mask.float()).sum()
-                                                if total_valid_k > 0:
-                                                    metrics[f"val-topk/overlap_ratio_chunk_{chunk_key}"] = (total_overlap_k / total_valid_k).item()
-                                                
+                                                total_valid = chunk_student_valid.float().sum()
+                                                total_overlap = (chunk_student_overlap * chunk_student_valid.float()).sum()
+                                                if total_valid > 0:
+                                                    metrics[f"val-topk/overlap_ratio_chunk_{chunk_key}"] = (total_overlap / total_valid).item()
+                                            
                                                 # Intersection
-                                                mask_inter = (chunk_tch_in_stu > 0.5) & chunk_valid_mask
-                                                if mask_inter.any():
-                                                    metrics[f"val-topk/adv_intersection_chunk_{chunk_key}"] = chunk_adv[mask_inter].mean().item()
-                                                    
-                                                    # Compute p metrics for intersection chunk (only_tch strategy)
-                                                    if student_on_tch_log_probs is not None and teacher_top_k_lp is not None:
-                                                        chunk_stu_lp = student_on_tch_log_probs[:, start_idx:end_idx]
-                                                        chunk_tch_lp = teacher_top_k_lp[:, start_idx:end_idx]
-                                                        student_p_c = torch.exp(chunk_stu_lp)
-                                                        teacher_p_c = torch.exp(chunk_tch_lp)
-                                                        inter_pos_c = mask_inter.any(dim=-1)
-                                                        
-                                                        # p_sum metrics
-                                                        student_p_masked_c = torch.where(mask_inter, student_p_c, torch.zeros_like(student_p_c))
-                                                        teacher_p_masked_c = torch.where(mask_inter, teacher_p_c, torch.zeros_like(teacher_p_c))
-                                                        metrics[f"val-topk/student_p_sum_intersection_chunk_{chunk_key}"] = student_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
-                                                        metrics[f"val-topk/teacher_p_sum_intersection_chunk_{chunk_key}"] = teacher_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
-                                                        
-                                                        # max_p metrics
-                                                        student_p_for_max_c = torch.where(mask_inter, student_p_c, torch.full_like(student_p_c, float('-inf')))
-                                                        teacher_p_for_max_c = torch.where(mask_inter, teacher_p_c, torch.full_like(teacher_p_c, float('-inf')))
-                                                        max_stu_idx_c = student_p_for_max_c.argmax(dim=-1)
-                                                        max_tch_idx_c = teacher_p_for_max_c.argmax(dim=-1)
-                                                        
-                                                        max_stu_p_c = student_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        tch_p_at_max_stu_c = teacher_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        adv_at_max_stu_c = chunk_adv.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        max_tch_p_c = teacher_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        stu_p_at_max_tch_c = student_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        adv_at_max_tch_c = chunk_adv.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        
-                                                        metrics[f"val-topk/max_student_p_intersection_chunk_{chunk_key}"] = max_stu_p_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-topk/teacher_p_at_max_student_intersection_chunk_{chunk_key}"] = tch_p_at_max_stu_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-topk/adv_at_max_student_intersection_chunk_{chunk_key}"] = adv_at_max_stu_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-topk/max_teacher_p_intersection_chunk_{chunk_key}"] = max_tch_p_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-topk/student_p_at_max_teacher_intersection_chunk_{chunk_key}"] = stu_p_at_max_tch_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-topk/adv_at_max_teacher_intersection_chunk_{chunk_key}"] = adv_at_max_tch_c[inter_pos_c].mean().item()
-                                                        
-                                                        # max/min adv metrics
-                                                        adv_for_max_c = torch.where(mask_inter, chunk_adv, torch.full_like(chunk_adv, float('-inf')))
-                                                        adv_for_min_c = torch.where(mask_inter, chunk_adv, torch.full_like(chunk_adv, float('inf')))
-                                                        max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
-                                                        min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
-                                                        
-                                                        max_adv_c = chunk_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        stu_p_at_max_adv_c = student_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        tch_p_at_max_adv_c = teacher_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        min_adv_c = chunk_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        stu_p_at_min_adv_c = student_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        tch_p_at_min_adv_c = teacher_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        
-                                                        metrics[f"val-extrema/max_adv_intersection_chunk_{chunk_key}"] = max_adv_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-extrema/student_p_at_max_adv_intersection_chunk_{chunk_key}"] = stu_p_at_max_adv_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-extrema/teacher_p_at_max_adv_intersection_chunk_{chunk_key}"] = tch_p_at_max_adv_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-extrema/min_adv_intersection_chunk_{chunk_key}"] = min_adv_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-extrema/student_p_at_min_adv_intersection_chunk_{chunk_key}"] = stu_p_at_min_adv_c[inter_pos_c].mean().item()
-                                                        metrics[f"val-extrema/teacher_p_at_min_adv_intersection_chunk_{chunk_key}"] = tch_p_at_min_adv_c[inter_pos_c].mean().item()
+                                                mask_inter_c = (chunk_student_overlap > 0.5) & chunk_student_valid
+                                                if mask_inter_c.any():
+                                                    metrics[f"val-topk/adv_intersection_chunk_{chunk_key}"] = chunk_student_adv[mask_inter_c].mean().item()
                                                 
-                                                # Only Teacher
-                                                mask_only_tch = (chunk_tch_in_stu < 0.5) & chunk_valid_mask
-                                                if mask_only_tch.any():
-                                                    metrics[f"val-topk/adv_only_tch_chunk_{chunk_key}"] = chunk_adv[mask_only_tch].mean().item()
-                                        else:
-                                            # only_stu, intersection: overlap_mask and advantages both (B, T, K)
-                                            global_valid_mask_float_k = response_mask.unsqueeze(-1).expand_as(overlap_mask).float()
-                                            global_valid_mask_bool_k = global_valid_mask_float_k > 0.5
-                                            
-                                            # 1. Global Overlap Ratio
-                                            global_total_valid_k = global_valid_mask_float_k.sum()
-                                            global_total_overlap_k = (overlap_mask * global_valid_mask_float_k).sum()
-                                            
-                                            if global_total_valid_k > 0:
-                                                metrics["val-topk/overlap_ratio"] = (global_total_overlap_k / global_total_valid_k).item()
-                                            
-                                            # 2. Global Advantage Analysis
-                                            # Intersection Advantage
-                                            global_mask_inter = (overlap_mask > 0.5) & global_valid_mask_bool_k
-                                            if global_mask_inter.any():
-                                                global_avg_adv_inter = advantages[global_mask_inter].mean()
-                                                metrics["val-topk/adv_intersection"] = global_avg_adv_inter.item()
-                                                
-                                                # Compute p metrics for intersection (only_stu/intersection strategy)
-                                                if student_log_probs is not None and teacher_on_stu_log_probs is not None:
-                                                    student_p = torch.exp(student_log_probs)
-                                                    teacher_p = torch.exp(teacher_on_stu_log_probs)
-                                                    inter_positions = global_mask_inter.any(dim=-1)
-                                                    
-                                                    # p_sum metrics
-                                                    student_p_masked = torch.where(global_mask_inter, student_p, torch.zeros_like(student_p))
-                                                    teacher_p_masked = torch.where(global_mask_inter, teacher_p, torch.zeros_like(teacher_p))
-                                                    metrics["val-topk/student_p_sum_intersection"] = student_p_masked.sum(dim=-1)[inter_positions].mean().item()
-                                                    metrics["val-topk/teacher_p_sum_intersection"] = teacher_p_masked.sum(dim=-1)[inter_positions].mean().item()
-                                                    
-                                                    # max_p metrics
-                                                    student_p_for_max = torch.where(global_mask_inter, student_p, torch.full_like(student_p, float('-inf')))
-                                                    teacher_p_for_max = torch.where(global_mask_inter, teacher_p, torch.full_like(teacher_p, float('-inf')))
-                                                    max_stu_idx = student_p_for_max.argmax(dim=-1)
-                                                    max_tch_idx = teacher_p_for_max.argmax(dim=-1)
-                                                    
-                                                    max_stu_p = student_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_max_stu = teacher_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                    adv_at_max_stu = advantages.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
-                                                    max_tch_p = teacher_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_max_tch = student_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                    adv_at_max_tch = advantages.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
-                                                    
-                                                    metrics["val-topk/max_student_p_intersection"] = max_stu_p[inter_positions].mean().item()
-                                                    metrics["val-topk/teacher_p_at_max_student_intersection"] = tch_p_at_max_stu[inter_positions].mean().item()
-                                                    metrics["val-topk/adv_at_max_student_intersection"] = adv_at_max_stu[inter_positions].mean().item()
-                                                    metrics["val-topk/max_teacher_p_intersection"] = max_tch_p[inter_positions].mean().item()
-                                                    metrics["val-topk/student_p_at_max_teacher_intersection"] = stu_p_at_max_tch[inter_positions].mean().item()
-                                                    metrics["val-topk/adv_at_max_teacher_intersection"] = adv_at_max_tch[inter_positions].mean().item()
-                                                    
-                                                    # max/min adv metrics
-                                                    adv_for_max = torch.where(global_mask_inter, advantages, torch.full_like(advantages, float('-inf')))
-                                                    adv_for_min = torch.where(global_mask_inter, advantages, torch.full_like(advantages, float('inf')))
-                                                    max_adv_idx = adv_for_max.argmax(dim=-1)
-                                                    min_adv_idx = adv_for_min.argmin(dim=-1)
-                                                    
-                                                    max_adv = advantages.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_max_adv = student_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_max_adv = teacher_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    min_adv = advantages.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    stu_p_at_min_adv = student_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    tch_p_at_min_adv = teacher_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
-                                                    
-                                                    metrics["val-extrema/max_adv_intersection"] = max_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/student_p_at_max_adv_intersection"] = stu_p_at_max_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/teacher_p_at_max_adv_intersection"] = tch_p_at_max_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/min_adv_intersection"] = min_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/student_p_at_min_adv_intersection"] = stu_p_at_min_adv[inter_positions].mean().item()
-                                                    metrics["val-extrema/teacher_p_at_min_adv_intersection"] = tch_p_at_min_adv[inter_positions].mean().item()
-                                                
-                                            # Only Student Advantage
-                                            global_mask_only_stu = (overlap_mask < 0.5) & global_valid_mask_bool_k
-                                            if global_mask_only_stu.any():
-                                                global_avg_adv_only_stu = advantages[global_mask_only_stu].mean()
-                                                metrics["val-topk/adv_only_stu"] = global_avg_adv_only_stu.item()
-
-                                            chunk_size = 1024
-                                            
-                                            # We can iterate up to max_len
-                                            for start_idx in range(0, max_len, chunk_size):
-                                                end_idx = min(start_idx + chunk_size, max_len)
-                                                chunk_key = f"{start_idx}_{end_idx}"
-                                                
-                                                # Slice tensors
-                                                chunk_response_mask = response_mask[:, start_idx:end_idx].bool() # (BS, Chunk)
-                                                chunk_overlap_mask = overlap_mask[:, start_idx:end_idx] # (BS, Chunk, K)
-                                                chunk_adv = advantages[:, start_idx:end_idx] # (BS, Chunk, K)
-                                                
-                                                if not chunk_response_mask.any():
-                                                    continue
-                                                
-                                                # Expand response mask to K for element-wise ops
-                                                chunk_valid_mask = chunk_response_mask.unsqueeze(-1).expand_as(chunk_overlap_mask)
-                                                
-                                                # 1. Overlap Ratio per chunk
-                                                total_valid_k = chunk_valid_mask.sum()
-                                                total_overlap_k = (chunk_overlap_mask * chunk_valid_mask.float()).sum()
-                                                
-                                                if total_valid_k > 0:
-                                                    metrics[f"val-topk/overlap_ratio_chunk_{chunk_key}"] = (total_overlap_k / total_valid_k).item()
-                                                
-                                                # 2. Advantage Analysis
-                                                # Intersection Advantage
-                                                mask_inter = (chunk_overlap_mask > 0.5) & chunk_valid_mask
-                                                if mask_inter.any():
-                                                    avg_adv_inter = chunk_adv[mask_inter].mean()
-                                                    metrics[f"val-topk/adv_intersection_chunk_{chunk_key}"] = avg_adv_inter.item()
-                                                    
-                                                    # Compute p metrics for intersection chunk (only_stu/intersection strategy)
+                                                    # Compute p metrics for intersection chunk (union strategy)
                                                     if student_log_probs is not None and teacher_on_stu_log_probs is not None:
                                                         chunk_student_lp = student_log_probs[:, start_idx:end_idx]
                                                         chunk_teacher_lp = teacher_on_stu_log_probs[:, start_idx:end_idx]
                                                         student_p_c = torch.exp(chunk_student_lp)
                                                         teacher_p_c = torch.exp(chunk_teacher_lp)
-                                                        inter_pos_c = mask_inter.any(dim=-1)
-                                                        
+                                                        inter_pos_c = mask_inter_c.any(dim=-1)
+                                                    
                                                         # p_sum metrics
-                                                        student_p_masked_c = torch.where(mask_inter, student_p_c, torch.zeros_like(student_p_c))
-                                                        teacher_p_masked_c = torch.where(mask_inter, teacher_p_c, torch.zeros_like(teacher_p_c))
+                                                        student_p_masked_c = torch.where(mask_inter_c, student_p_c, torch.zeros_like(student_p_c))
+                                                        teacher_p_masked_c = torch.where(mask_inter_c, teacher_p_c, torch.zeros_like(teacher_p_c))
                                                         metrics[f"val-topk/student_p_sum_intersection_chunk_{chunk_key}"] = student_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
                                                         metrics[f"val-topk/teacher_p_sum_intersection_chunk_{chunk_key}"] = teacher_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
-                                                        
+                                                    
                                                         # max_p metrics
-                                                        student_p_for_max_c = torch.where(mask_inter, student_p_c, torch.full_like(student_p_c, float('-inf')))
-                                                        teacher_p_for_max_c = torch.where(mask_inter, teacher_p_c, torch.full_like(teacher_p_c, float('-inf')))
+                                                        student_p_for_max_c = torch.where(mask_inter_c, student_p_c, torch.full_like(student_p_c, float('-inf')))
+                                                        teacher_p_for_max_c = torch.where(mask_inter_c, teacher_p_c, torch.full_like(teacher_p_c, float('-inf')))
                                                         max_stu_idx_c = student_p_for_max_c.argmax(dim=-1)
                                                         max_tch_idx_c = teacher_p_for_max_c.argmax(dim=-1)
-                                                        
+                                                    
                                                         max_stu_p_c = student_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
                                                         tch_p_at_max_stu_c = teacher_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        adv_at_max_stu_c = chunk_adv.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        adv_at_max_stu_c = chunk_student_adv.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
                                                         max_tch_p_c = teacher_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
                                                         stu_p_at_max_tch_c = student_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        adv_at_max_tch_c = chunk_adv.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        
+                                                        adv_at_max_tch_c = chunk_student_adv.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                    
                                                         metrics[f"val-topk/max_student_p_intersection_chunk_{chunk_key}"] = max_stu_p_c[inter_pos_c].mean().item()
                                                         metrics[f"val-topk/teacher_p_at_max_student_intersection_chunk_{chunk_key}"] = tch_p_at_max_stu_c[inter_pos_c].mean().item()
                                                         metrics[f"val-topk/adv_at_max_student_intersection_chunk_{chunk_key}"] = adv_at_max_stu_c[inter_pos_c].mean().item()
                                                         metrics[f"val-topk/max_teacher_p_intersection_chunk_{chunk_key}"] = max_tch_p_c[inter_pos_c].mean().item()
                                                         metrics[f"val-topk/student_p_at_max_teacher_intersection_chunk_{chunk_key}"] = stu_p_at_max_tch_c[inter_pos_c].mean().item()
                                                         metrics[f"val-topk/adv_at_max_teacher_intersection_chunk_{chunk_key}"] = adv_at_max_tch_c[inter_pos_c].mean().item()
-                                                        
+                                                    
                                                         # max/min adv metrics
-                                                        adv_for_max_c = torch.where(mask_inter, chunk_adv, torch.full_like(chunk_adv, float('-inf')))
-                                                        adv_for_min_c = torch.where(mask_inter, chunk_adv, torch.full_like(chunk_adv, float('inf')))
+                                                        adv_for_max_c = torch.where(mask_inter_c, chunk_student_adv, torch.full_like(chunk_student_adv, float('-inf')))
+                                                        adv_for_min_c = torch.where(mask_inter_c, chunk_student_adv, torch.full_like(chunk_student_adv, float('inf')))
                                                         max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
                                                         min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
-                                                        
-                                                        max_adv_c = chunk_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                    
+                                                        max_adv_c = chunk_student_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
                                                         stu_p_at_max_adv_c = student_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
                                                         tch_p_at_max_adv_c = teacher_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        min_adv_c = chunk_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        min_adv_c = chunk_student_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
                                                         stu_p_at_min_adv_c = student_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
                                                         tch_p_at_min_adv_c = teacher_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
-                                                        
+                                                    
                                                         metrics[f"val-extrema/max_adv_intersection_chunk_{chunk_key}"] = max_adv_c[inter_pos_c].mean().item()
                                                         metrics[f"val-extrema/student_p_at_max_adv_intersection_chunk_{chunk_key}"] = stu_p_at_max_adv_c[inter_pos_c].mean().item()
                                                         metrics[f"val-extrema/teacher_p_at_max_adv_intersection_chunk_{chunk_key}"] = tch_p_at_max_adv_c[inter_pos_c].mean().item()
                                                         metrics[f"val-extrema/min_adv_intersection_chunk_{chunk_key}"] = min_adv_c[inter_pos_c].mean().item()
                                                         metrics[f"val-extrema/student_p_at_min_adv_intersection_chunk_{chunk_key}"] = stu_p_at_min_adv_c[inter_pos_c].mean().item()
                                                         metrics[f"val-extrema/teacher_p_at_min_adv_intersection_chunk_{chunk_key}"] = tch_p_at_min_adv_c[inter_pos_c].mean().item()
-                                                    
-                                                # Only Student Advantage
-                                                mask_only_stu = (chunk_overlap_mask < 0.5) & chunk_valid_mask
-                                                if mask_only_stu.any():
-                                                    avg_adv_only_stu = chunk_adv[mask_only_stu].mean()
-                                                    metrics[f"val-topk/adv_only_stu_chunk_{chunk_key}"] = avg_adv_only_stu.item()
                                             
+                                                # Only Student
+                                                mask_only_stu_c = (chunk_student_overlap < 0.5) & chunk_student_valid
+                                                if mask_only_stu_c.any():
+                                                    metrics[f"val-topk/adv_only_stu_chunk_{chunk_key}"] = chunk_student_adv[mask_only_stu_c].mean().item()
+                                                
+                                                    # val-extrema metrics for only_stu chunk
+                                                    if student_log_probs is not None and teacher_on_stu_log_probs is not None:
+                                                        only_stu_pos_c = mask_only_stu_c.any(dim=-1)
+                                                        adv_for_max_c = torch.where(mask_only_stu_c, chunk_student_adv, torch.full_like(chunk_student_adv, float('-inf')))
+                                                        adv_for_min_c = torch.where(mask_only_stu_c, chunk_student_adv, torch.full_like(chunk_student_adv, float('inf')))
+                                                        max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
+                                                        min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
+                                                    
+                                                        max_adv_c = chunk_student_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_max_adv_c = student_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_max_adv_c = teacher_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        min_adv_c = chunk_student_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_min_adv_c = student_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_min_adv_c = teacher_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                    
+                                                        metrics[f"val-extrema/max_adv_only_stu_chunk_{chunk_key}"] = max_adv_c[only_stu_pos_c].mean().item()
+                                                        metrics[f"val-extrema/student_p_at_max_adv_only_stu_chunk_{chunk_key}"] = stu_p_at_max_adv_c[only_stu_pos_c].mean().item()
+                                                        metrics[f"val-extrema/teacher_p_at_max_adv_only_stu_chunk_{chunk_key}"] = tch_p_at_max_adv_c[only_stu_pos_c].mean().item()
+                                                        metrics[f"val-extrema/min_adv_only_stu_chunk_{chunk_key}"] = min_adv_c[only_stu_pos_c].mean().item()
+                                                        metrics[f"val-extrema/student_p_at_min_adv_only_stu_chunk_{chunk_key}"] = stu_p_at_min_adv_c[only_stu_pos_c].mean().item()
+                                                        metrics[f"val-extrema/teacher_p_at_min_adv_only_stu_chunk_{chunk_key}"] = tch_p_at_min_adv_c[only_stu_pos_c].mean().item()
+                                            
+                                                # Only Teacher
+                                                mask_only_tch_c = (chunk_teacher_overlap < 0.5) & chunk_teacher_valid
+                                                if mask_only_tch_c.any():
+                                                    metrics[f"val-topk/adv_only_tch_chunk_{chunk_key}"] = chunk_teacher_adv[mask_only_tch_c].mean().item()
+                                                
+                                                    # val-extrema metrics for only_tch chunk
+                                                    if teacher_log_probs is not None and student_on_tch_log_probs is not None:
+                                                        only_tch_pos_c = mask_only_tch_c.any(dim=-1)
+                                                        chunk_teacher_lp = teacher_log_probs[:, start_idx:end_idx]
+                                                        chunk_stu_on_tch_lp = student_on_tch_log_probs[:, start_idx:end_idx]
+                                                        teacher_p_tch_c = torch.exp(chunk_teacher_lp)
+                                                        student_p_tch_c = torch.exp(chunk_stu_on_tch_lp)
+                                                    
+                                                        adv_for_max_c = torch.where(mask_only_tch_c, chunk_teacher_adv, torch.full_like(chunk_teacher_adv, float('-inf')))
+                                                        adv_for_min_c = torch.where(mask_only_tch_c, chunk_teacher_adv, torch.full_like(chunk_teacher_adv, float('inf')))
+                                                        max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
+                                                        min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
+                                                    
+                                                        max_adv_c = chunk_teacher_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_max_adv_c = student_p_tch_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_max_adv_c = teacher_p_tch_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        min_adv_c = chunk_teacher_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_min_adv_c = student_p_tch_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_min_adv_c = teacher_p_tch_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                    
+                                                        metrics[f"val-extrema/max_adv_only_tch_chunk_{chunk_key}"] = max_adv_c[only_tch_pos_c].mean().item()
+                                                        metrics[f"val-extrema/student_p_at_max_adv_only_tch_chunk_{chunk_key}"] = stu_p_at_max_adv_c[only_tch_pos_c].mean().item()
+                                                        metrics[f"val-extrema/teacher_p_at_max_adv_only_tch_chunk_{chunk_key}"] = tch_p_at_max_adv_c[only_tch_pos_c].mean().item()
+                                                        metrics[f"val-extrema/min_adv_only_tch_chunk_{chunk_key}"] = min_adv_c[only_tch_pos_c].mean().item()
+                                                        metrics[f"val-extrema/student_p_at_min_adv_only_tch_chunk_{chunk_key}"] = stu_p_at_min_adv_c[only_tch_pos_c].mean().item()
+                                                        metrics[f"val-extrema/teacher_p_at_min_adv_only_tch_chunk_{chunk_key}"] = tch_p_at_min_adv_c[only_tch_pos_c].mean().item()
+                                    
+                                        else:
+                                            # Non-union strategies (only_stu, only_tch, intersection)
+                                            # For only_tch, use teacher_in_student_mask; for others, use overlap_mask
+                                            if strategy == "only_tch" and "teacher_in_student_mask" in batch.batch:
+                                                # For only_tch: advantages are for Teacher top k
+                                                # teacher_in_student_mask: (B, T, K) - Teacher ID in Student top k
+                                                tch_in_stu_mask = batch.batch["teacher_in_student_mask"]
+                                                global_valid_mask_float_k = response_mask.unsqueeze(-1).expand_as(tch_in_stu_mask).float()
+                                                global_valid_mask_bool_k = global_valid_mask_float_k > 0.5
+                                            
+                                                # 1. Global Overlap Ratio (Teacher side)
+                                                global_total_valid_k = global_valid_mask_float_k.sum()
+                                                global_total_overlap_k = (tch_in_stu_mask * global_valid_mask_float_k).sum()
+                                            
+                                                if global_total_valid_k > 0:
+                                                    metrics["val-topk/overlap_ratio"] = (global_total_overlap_k / global_total_valid_k).item()
+                                            
+                                                # 2. Intersection Advantage (Teacher tokens in Student top k)
+                                                global_mask_inter = (tch_in_stu_mask > 0.5) & global_valid_mask_bool_k
+                                                if global_mask_inter.any():
+                                                    global_avg_adv_inter = advantages[global_mask_inter].mean()
+                                                    metrics["val-topk/adv_intersection"] = global_avg_adv_inter.item()
+                                                
+                                                    # Compute p metrics for intersection (only_tch strategy)
+                                                    student_on_tch_log_probs = batch.batch.get("student_log_probs_on_teacher_ids", None)
+                                                    teacher_top_k_lp = batch.batch.get("teacher_top_k_log_probs", None)
+                                                    if student_on_tch_log_probs is not None and teacher_top_k_lp is not None:
+                                                        student_p = torch.exp(student_on_tch_log_probs)
+                                                        teacher_p = torch.exp(teacher_top_k_lp)
+                                                        inter_positions = global_mask_inter.any(dim=-1)
+                                                    
+                                                        # p_sum metrics
+                                                        student_p_masked = torch.where(global_mask_inter, student_p, torch.zeros_like(student_p))
+                                                        teacher_p_masked = torch.where(global_mask_inter, teacher_p, torch.zeros_like(teacher_p))
+                                                        metrics["val-topk/student_p_sum_intersection"] = student_p_masked.sum(dim=-1)[inter_positions].mean().item()
+                                                        metrics["val-topk/teacher_p_sum_intersection"] = teacher_p_masked.sum(dim=-1)[inter_positions].mean().item()
+                                                    
+                                                        # max_p metrics
+                                                        student_p_for_max = torch.where(global_mask_inter, student_p, torch.full_like(student_p, float('-inf')))
+                                                        teacher_p_for_max = torch.where(global_mask_inter, teacher_p, torch.full_like(teacher_p, float('-inf')))
+                                                        max_stu_idx = student_p_for_max.argmax(dim=-1)
+                                                        max_tch_idx = teacher_p_for_max.argmax(dim=-1)
+                                                    
+                                                        max_stu_p = student_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_max_stu = teacher_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                        adv_at_max_stu = advantages.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                        max_tch_p = teacher_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_max_tch = student_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                        adv_at_max_tch = advantages.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                    
+                                                        metrics["val-topk/max_student_p_intersection"] = max_stu_p[inter_positions].mean().item()
+                                                        metrics["val-topk/teacher_p_at_max_student_intersection"] = tch_p_at_max_stu[inter_positions].mean().item()
+                                                        metrics["val-topk/adv_at_max_student_intersection"] = adv_at_max_stu[inter_positions].mean().item()
+                                                        metrics["val-topk/max_teacher_p_intersection"] = max_tch_p[inter_positions].mean().item()
+                                                        metrics["val-topk/student_p_at_max_teacher_intersection"] = stu_p_at_max_tch[inter_positions].mean().item()
+                                                        metrics["val-topk/adv_at_max_teacher_intersection"] = adv_at_max_tch[inter_positions].mean().item()
+                                                    
+                                                        # max/min adv metrics
+                                                        adv_for_max = torch.where(global_mask_inter, advantages, torch.full_like(advantages, float('-inf')))
+                                                        adv_for_min = torch.where(global_mask_inter, advantages, torch.full_like(advantages, float('inf')))
+                                                        max_adv_idx = adv_for_max.argmax(dim=-1)
+                                                        min_adv_idx = adv_for_min.argmin(dim=-1)
+                                                    
+                                                        max_adv = advantages.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_max_adv = student_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_max_adv = teacher_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        min_adv = advantages.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_min_adv = student_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_min_adv = teacher_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    
+                                                        metrics["val-extrema/max_adv_intersection"] = max_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/student_p_at_max_adv_intersection"] = stu_p_at_max_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/teacher_p_at_max_adv_intersection"] = tch_p_at_max_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/min_adv_intersection"] = min_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/student_p_at_min_adv_intersection"] = stu_p_at_min_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/teacher_p_at_min_adv_intersection"] = tch_p_at_min_adv[inter_positions].mean().item()
+                                                
+                                                # 3. Only Teacher Advantage (Teacher tokens NOT in Student top k)
+                                                global_mask_only_tch = (tch_in_stu_mask < 0.5) & global_valid_mask_bool_k
+                                                if global_mask_only_tch.any():
+                                                    global_avg_adv_only_tch = advantages[global_mask_only_tch].mean()
+                                                    metrics["val-topk/adv_only_tch"] = global_avg_adv_only_tch.item()
+
+                                                chunk_size = 1024
+                                                for start_idx in range(0, max_len, chunk_size):
+                                                    end_idx = min(start_idx + chunk_size, max_len)
+                                                    chunk_key = f"{start_idx}_{end_idx}"
+                                                
+                                                    chunk_response_mask = response_mask[:, start_idx:end_idx].bool()
+                                                    chunk_tch_in_stu = tch_in_stu_mask[:, start_idx:end_idx]
+                                                    chunk_adv = advantages[:, start_idx:end_idx]
+                                                
+                                                    if not chunk_response_mask.any():
+                                                        continue
+                                                
+                                                    chunk_valid_mask = chunk_response_mask.unsqueeze(-1).expand_as(chunk_tch_in_stu)
+                                                
+                                                    # Overlap Ratio
+                                                    total_valid_k = chunk_valid_mask.sum()
+                                                    total_overlap_k = (chunk_tch_in_stu * chunk_valid_mask.float()).sum()
+                                                    if total_valid_k > 0:
+                                                        metrics[f"val-topk/overlap_ratio_chunk_{chunk_key}"] = (total_overlap_k / total_valid_k).item()
+                                                
+                                                    # Intersection
+                                                    mask_inter = (chunk_tch_in_stu > 0.5) & chunk_valid_mask
+                                                    if mask_inter.any():
+                                                        metrics[f"val-topk/adv_intersection_chunk_{chunk_key}"] = chunk_adv[mask_inter].mean().item()
+                                                    
+                                                        # Compute p metrics for intersection chunk (only_tch strategy)
+                                                        if student_on_tch_log_probs is not None and teacher_top_k_lp is not None:
+                                                            chunk_stu_lp = student_on_tch_log_probs[:, start_idx:end_idx]
+                                                            chunk_tch_lp = teacher_top_k_lp[:, start_idx:end_idx]
+                                                            student_p_c = torch.exp(chunk_stu_lp)
+                                                            teacher_p_c = torch.exp(chunk_tch_lp)
+                                                            inter_pos_c = mask_inter.any(dim=-1)
+                                                        
+                                                            # p_sum metrics
+                                                            student_p_masked_c = torch.where(mask_inter, student_p_c, torch.zeros_like(student_p_c))
+                                                            teacher_p_masked_c = torch.where(mask_inter, teacher_p_c, torch.zeros_like(teacher_p_c))
+                                                            metrics[f"val-topk/student_p_sum_intersection_chunk_{chunk_key}"] = student_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/teacher_p_sum_intersection_chunk_{chunk_key}"] = teacher_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
+                                                        
+                                                            # max_p metrics
+                                                            student_p_for_max_c = torch.where(mask_inter, student_p_c, torch.full_like(student_p_c, float('-inf')))
+                                                            teacher_p_for_max_c = torch.where(mask_inter, teacher_p_c, torch.full_like(teacher_p_c, float('-inf')))
+                                                            max_stu_idx_c = student_p_for_max_c.argmax(dim=-1)
+                                                            max_tch_idx_c = teacher_p_for_max_c.argmax(dim=-1)
+                                                        
+                                                            max_stu_p_c = student_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            tch_p_at_max_stu_c = teacher_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            adv_at_max_stu_c = chunk_adv.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            max_tch_p_c = teacher_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            stu_p_at_max_tch_c = student_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            adv_at_max_tch_c = chunk_adv.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        
+                                                            metrics[f"val-topk/max_student_p_intersection_chunk_{chunk_key}"] = max_stu_p_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/teacher_p_at_max_student_intersection_chunk_{chunk_key}"] = tch_p_at_max_stu_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/adv_at_max_student_intersection_chunk_{chunk_key}"] = adv_at_max_stu_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/max_teacher_p_intersection_chunk_{chunk_key}"] = max_tch_p_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/student_p_at_max_teacher_intersection_chunk_{chunk_key}"] = stu_p_at_max_tch_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/adv_at_max_teacher_intersection_chunk_{chunk_key}"] = adv_at_max_tch_c[inter_pos_c].mean().item()
+                                                        
+                                                            # max/min adv metrics
+                                                            adv_for_max_c = torch.where(mask_inter, chunk_adv, torch.full_like(chunk_adv, float('-inf')))
+                                                            adv_for_min_c = torch.where(mask_inter, chunk_adv, torch.full_like(chunk_adv, float('inf')))
+                                                            max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
+                                                            min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
+                                                        
+                                                            max_adv_c = chunk_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            stu_p_at_max_adv_c = student_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            tch_p_at_max_adv_c = teacher_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            min_adv_c = chunk_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            stu_p_at_min_adv_c = student_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            tch_p_at_min_adv_c = teacher_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        
+                                                            metrics[f"val-extrema/max_adv_intersection_chunk_{chunk_key}"] = max_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/student_p_at_max_adv_intersection_chunk_{chunk_key}"] = stu_p_at_max_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/teacher_p_at_max_adv_intersection_chunk_{chunk_key}"] = tch_p_at_max_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/min_adv_intersection_chunk_{chunk_key}"] = min_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/student_p_at_min_adv_intersection_chunk_{chunk_key}"] = stu_p_at_min_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/teacher_p_at_min_adv_intersection_chunk_{chunk_key}"] = tch_p_at_min_adv_c[inter_pos_c].mean().item()
+                                                
+                                                    # Only Teacher
+                                                    mask_only_tch = (chunk_tch_in_stu < 0.5) & chunk_valid_mask
+                                                    if mask_only_tch.any():
+                                                        metrics[f"val-topk/adv_only_tch_chunk_{chunk_key}"] = chunk_adv[mask_only_tch].mean().item()
+                                            else:
+                                                # only_stu, intersection: overlap_mask and advantages both (B, T, K)
+                                                global_valid_mask_float_k = response_mask.unsqueeze(-1).expand_as(overlap_mask).float()
+                                                global_valid_mask_bool_k = global_valid_mask_float_k > 0.5
+                                            
+                                                # 1. Global Overlap Ratio
+                                                global_total_valid_k = global_valid_mask_float_k.sum()
+                                                global_total_overlap_k = (overlap_mask * global_valid_mask_float_k).sum()
+                                            
+                                                if global_total_valid_k > 0:
+                                                    metrics["val-topk/overlap_ratio"] = (global_total_overlap_k / global_total_valid_k).item()
+                                            
+                                                # 2. Global Advantage Analysis
+                                                # Intersection Advantage
+                                                global_mask_inter = (overlap_mask > 0.5) & global_valid_mask_bool_k
+                                                if global_mask_inter.any():
+                                                    global_avg_adv_inter = advantages[global_mask_inter].mean()
+                                                    metrics["val-topk/adv_intersection"] = global_avg_adv_inter.item()
+                                                
+                                                    # Compute p metrics for intersection (only_stu/intersection strategy)
+                                                    if student_log_probs is not None and teacher_on_stu_log_probs is not None:
+                                                        student_p = torch.exp(student_log_probs)
+                                                        teacher_p = torch.exp(teacher_on_stu_log_probs)
+                                                        inter_positions = global_mask_inter.any(dim=-1)
+                                                    
+                                                        # p_sum metrics
+                                                        student_p_masked = torch.where(global_mask_inter, student_p, torch.zeros_like(student_p))
+                                                        teacher_p_masked = torch.where(global_mask_inter, teacher_p, torch.zeros_like(teacher_p))
+                                                        metrics["val-topk/student_p_sum_intersection"] = student_p_masked.sum(dim=-1)[inter_positions].mean().item()
+                                                        metrics["val-topk/teacher_p_sum_intersection"] = teacher_p_masked.sum(dim=-1)[inter_positions].mean().item()
+                                                    
+                                                        # max_p metrics
+                                                        student_p_for_max = torch.where(global_mask_inter, student_p, torch.full_like(student_p, float('-inf')))
+                                                        teacher_p_for_max = torch.where(global_mask_inter, teacher_p, torch.full_like(teacher_p, float('-inf')))
+                                                        max_stu_idx = student_p_for_max.argmax(dim=-1)
+                                                        max_tch_idx = teacher_p_for_max.argmax(dim=-1)
+                                                    
+                                                        max_stu_p = student_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_max_stu = teacher_p.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                        adv_at_max_stu = advantages.gather(-1, max_stu_idx.unsqueeze(-1)).squeeze(-1)
+                                                        max_tch_p = teacher_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_max_tch = student_p.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                        adv_at_max_tch = advantages.gather(-1, max_tch_idx.unsqueeze(-1)).squeeze(-1)
+                                                    
+                                                        metrics["val-topk/max_student_p_intersection"] = max_stu_p[inter_positions].mean().item()
+                                                        metrics["val-topk/teacher_p_at_max_student_intersection"] = tch_p_at_max_stu[inter_positions].mean().item()
+                                                        metrics["val-topk/adv_at_max_student_intersection"] = adv_at_max_stu[inter_positions].mean().item()
+                                                        metrics["val-topk/max_teacher_p_intersection"] = max_tch_p[inter_positions].mean().item()
+                                                        metrics["val-topk/student_p_at_max_teacher_intersection"] = stu_p_at_max_tch[inter_positions].mean().item()
+                                                        metrics["val-topk/adv_at_max_teacher_intersection"] = adv_at_max_tch[inter_positions].mean().item()
+                                                    
+                                                        # max/min adv metrics
+                                                        adv_for_max = torch.where(global_mask_inter, advantages, torch.full_like(advantages, float('-inf')))
+                                                        adv_for_min = torch.where(global_mask_inter, advantages, torch.full_like(advantages, float('inf')))
+                                                        max_adv_idx = adv_for_max.argmax(dim=-1)
+                                                        min_adv_idx = adv_for_min.argmin(dim=-1)
+                                                    
+                                                        max_adv = advantages.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_max_adv = student_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_max_adv = teacher_p.gather(-1, max_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        min_adv = advantages.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        stu_p_at_min_adv = student_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                        tch_p_at_min_adv = teacher_p.gather(-1, min_adv_idx.unsqueeze(-1)).squeeze(-1)
+                                                    
+                                                        metrics["val-extrema/max_adv_intersection"] = max_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/student_p_at_max_adv_intersection"] = stu_p_at_max_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/teacher_p_at_max_adv_intersection"] = tch_p_at_max_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/min_adv_intersection"] = min_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/student_p_at_min_adv_intersection"] = stu_p_at_min_adv[inter_positions].mean().item()
+                                                        metrics["val-extrema/teacher_p_at_min_adv_intersection"] = tch_p_at_min_adv[inter_positions].mean().item()
+                                                
+                                                # Only Student Advantage
+                                                global_mask_only_stu = (overlap_mask < 0.5) & global_valid_mask_bool_k
+                                                if global_mask_only_stu.any():
+                                                    global_avg_adv_only_stu = advantages[global_mask_only_stu].mean()
+                                                    metrics["val-topk/adv_only_stu"] = global_avg_adv_only_stu.item()
+
+                                                chunk_size = 1024
+                                            
+                                                # We can iterate up to max_len
+                                                for start_idx in range(0, max_len, chunk_size):
+                                                    end_idx = min(start_idx + chunk_size, max_len)
+                                                    chunk_key = f"{start_idx}_{end_idx}"
+                                                
+                                                    # Slice tensors
+                                                    chunk_response_mask = response_mask[:, start_idx:end_idx].bool() # (BS, Chunk)
+                                                    chunk_overlap_mask = overlap_mask[:, start_idx:end_idx] # (BS, Chunk, K)
+                                                    chunk_adv = advantages[:, start_idx:end_idx] # (BS, Chunk, K)
+                                                
+                                                    if not chunk_response_mask.any():
+                                                        continue
+                                                
+                                                    # Expand response mask to K for element-wise ops
+                                                    chunk_valid_mask = chunk_response_mask.unsqueeze(-1).expand_as(chunk_overlap_mask)
+                                                
+                                                    # 1. Overlap Ratio per chunk
+                                                    total_valid_k = chunk_valid_mask.sum()
+                                                    total_overlap_k = (chunk_overlap_mask * chunk_valid_mask.float()).sum()
+                                                
+                                                    if total_valid_k > 0:
+                                                        metrics[f"val-topk/overlap_ratio_chunk_{chunk_key}"] = (total_overlap_k / total_valid_k).item()
+                                                
+                                                    # 2. Advantage Analysis
+                                                    # Intersection Advantage
+                                                    mask_inter = (chunk_overlap_mask > 0.5) & chunk_valid_mask
+                                                    if mask_inter.any():
+                                                        avg_adv_inter = chunk_adv[mask_inter].mean()
+                                                        metrics[f"val-topk/adv_intersection_chunk_{chunk_key}"] = avg_adv_inter.item()
+                                                    
+                                                        # Compute p metrics for intersection chunk (only_stu/intersection strategy)
+                                                        if student_log_probs is not None and teacher_on_stu_log_probs is not None:
+                                                            chunk_student_lp = student_log_probs[:, start_idx:end_idx]
+                                                            chunk_teacher_lp = teacher_on_stu_log_probs[:, start_idx:end_idx]
+                                                            student_p_c = torch.exp(chunk_student_lp)
+                                                            teacher_p_c = torch.exp(chunk_teacher_lp)
+                                                            inter_pos_c = mask_inter.any(dim=-1)
+                                                        
+                                                            # p_sum metrics
+                                                            student_p_masked_c = torch.where(mask_inter, student_p_c, torch.zeros_like(student_p_c))
+                                                            teacher_p_masked_c = torch.where(mask_inter, teacher_p_c, torch.zeros_like(teacher_p_c))
+                                                            metrics[f"val-topk/student_p_sum_intersection_chunk_{chunk_key}"] = student_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/teacher_p_sum_intersection_chunk_{chunk_key}"] = teacher_p_masked_c.sum(dim=-1)[inter_pos_c].mean().item()
+                                                        
+                                                            # max_p metrics
+                                                            student_p_for_max_c = torch.where(mask_inter, student_p_c, torch.full_like(student_p_c, float('-inf')))
+                                                            teacher_p_for_max_c = torch.where(mask_inter, teacher_p_c, torch.full_like(teacher_p_c, float('-inf')))
+                                                            max_stu_idx_c = student_p_for_max_c.argmax(dim=-1)
+                                                            max_tch_idx_c = teacher_p_for_max_c.argmax(dim=-1)
+                                                        
+                                                            max_stu_p_c = student_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            tch_p_at_max_stu_c = teacher_p_c.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            adv_at_max_stu_c = chunk_adv.gather(-1, max_stu_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            max_tch_p_c = teacher_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            stu_p_at_max_tch_c = student_p_c.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            adv_at_max_tch_c = chunk_adv.gather(-1, max_tch_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        
+                                                            metrics[f"val-topk/max_student_p_intersection_chunk_{chunk_key}"] = max_stu_p_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/teacher_p_at_max_student_intersection_chunk_{chunk_key}"] = tch_p_at_max_stu_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/adv_at_max_student_intersection_chunk_{chunk_key}"] = adv_at_max_stu_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/max_teacher_p_intersection_chunk_{chunk_key}"] = max_tch_p_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/student_p_at_max_teacher_intersection_chunk_{chunk_key}"] = stu_p_at_max_tch_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-topk/adv_at_max_teacher_intersection_chunk_{chunk_key}"] = adv_at_max_tch_c[inter_pos_c].mean().item()
+                                                        
+                                                            # max/min adv metrics
+                                                            adv_for_max_c = torch.where(mask_inter, chunk_adv, torch.full_like(chunk_adv, float('-inf')))
+                                                            adv_for_min_c = torch.where(mask_inter, chunk_adv, torch.full_like(chunk_adv, float('inf')))
+                                                            max_adv_idx_c = adv_for_max_c.argmax(dim=-1)
+                                                            min_adv_idx_c = adv_for_min_c.argmin(dim=-1)
+                                                        
+                                                            max_adv_c = chunk_adv.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            stu_p_at_max_adv_c = student_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            tch_p_at_max_adv_c = teacher_p_c.gather(-1, max_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            min_adv_c = chunk_adv.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            stu_p_at_min_adv_c = student_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                            tch_p_at_min_adv_c = teacher_p_c.gather(-1, min_adv_idx_c.unsqueeze(-1)).squeeze(-1)
+                                                        
+                                                            metrics[f"val-extrema/max_adv_intersection_chunk_{chunk_key}"] = max_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/student_p_at_max_adv_intersection_chunk_{chunk_key}"] = stu_p_at_max_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/teacher_p_at_max_adv_intersection_chunk_{chunk_key}"] = tch_p_at_max_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/min_adv_intersection_chunk_{chunk_key}"] = min_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/student_p_at_min_adv_intersection_chunk_{chunk_key}"] = stu_p_at_min_adv_c[inter_pos_c].mean().item()
+                                                            metrics[f"val-extrema/teacher_p_at_min_adv_intersection_chunk_{chunk_key}"] = tch_p_at_min_adv_c[inter_pos_c].mean().item()
+                                                    
+                                                    # Only Student Advantage
+                                                    mask_only_stu = (chunk_overlap_mask < 0.5) & chunk_valid_mask
+                                                    if mask_only_stu.any():
+                                                        avg_adv_only_stu = chunk_adv[mask_only_stu].mean()
+                                                        metrics[f"val-topk/adv_only_stu_chunk_{chunk_key}"] = avg_adv_only_stu.item()
+                                            
+                                except Exception as e:
+                                    print(f"Error computing Top-K metrics: {e}")
+                                    import traceback
+                                    traceback.print_exc()
+                            batch = full_batch
+                            del full_batch
+
+                        if self.config.trainer.get("is_plot", False) and (self.global_steps == 1 or self.global_steps % 10 == 0):
+                            try:
+                                import matplotlib.pyplot as plt
+                                import swanlab
+                            
+                                # Check if teacher_entropy is available
+                                if "teacher_entropy" in batch.batch.keys():
+                                    teacher_entropy = batch.batch["teacher_entropy"]
+                                
+                                    # Determine advantage to use
+                                    if "token_level_advantage_direct" in batch.batch.keys():
+                                        adv = batch.batch["token_level_advantage_direct"]
+                                    else:
+                                        adv = batch.batch["advantages"]
+
+                                    if adv.dim() == 3:
+                                        adv = adv.sum(dim=-1)
+                                
+                                    response_mask = batch.batch["response_mask"]
+                                
+                                    # Move to CPU and detach
+                                    teacher_entropy_cpu = teacher_entropy.detach().cpu()
+                                    adv_cpu = adv.detach().cpu()
+                                    mask_cpu = response_mask.detach().cpu().bool()
+                                
+                                    # Create position indices
+                                    batch_size, seq_len = teacher_entropy_cpu.shape
+                                    positions = torch.arange(seq_len).unsqueeze(0).expand(batch_size, seq_len)
+                                
+                                    # Filter using mask
+                                    valid_indices = mask_cpu
+                                    valid_positions = positions[valid_indices].numpy()
+                                    valid_entropy = teacher_entropy_cpu[valid_indices].numpy()
+                                    valid_adv = adv_cpu[valid_indices].numpy()
+                                
+                                    # 1. Plot Teacher Entropy Scatter
+                                    plt.figure(figsize=(10, 6))
+                                    plt.scatter(valid_positions, valid_entropy, alpha=0.05, s=1)
+                                    plt.title(f"Teacher Entropy vs Position (Step {self.global_steps})")
+                                    plt.xlabel("Position")
+                                    plt.ylabel("Teacher Entropy")
+                                    plt.tight_layout()
+                                    entropy_plot = swanlab.Image(plt, caption=f"Teacher Entropy vs Position (Step {self.global_steps})")
+                                    plt.close()
+                                
+                                    # 2. Plot Advantage Scatter
+                                    plt.figure(figsize=(10, 6))
+                                    plt.scatter(valid_positions, valid_adv, alpha=0.05, s=1)
+                                    plt.title(f"Advantage vs Position (Step {self.global_steps})")
+                                    plt.xlabel("Position")
+                                    plt.ylabel("Advantage")
+                                    plt.tight_layout()
+                                    adv_plot = swanlab.Image(plt, caption=f"Advantage vs Position (Step {self.global_steps})")
+                                    plt.close()
+
+                                    # Compute Average per Position
+                                    # Need to handle masking correctly.
+                                    # Use float tensor for mask to sum counts
+                                    mask_float = mask_cpu.float()
+                                
+                                    # Sum values per position
+                                    sum_entropy = (teacher_entropy_cpu * mask_float).sum(dim=0)
+                                    sum_adv = (adv_cpu * mask_float).sum(dim=0)
+                                    count_per_pos = mask_float.sum(dim=0)
+                                
+                                    # Avoid division by zero
+                                    valid_pos_mask = count_per_pos > 0
+                                    avg_entropy = torch.zeros_like(sum_entropy)
+                                    avg_adv = torch.zeros_like(sum_adv)
+                                
+                                    avg_entropy[valid_pos_mask] = sum_entropy[valid_pos_mask] / count_per_pos[valid_pos_mask]
+                                    avg_adv[valid_pos_mask] = sum_adv[valid_pos_mask] / count_per_pos[valid_pos_mask]
+
+                                    # --- New Split Advantage Plots ---
+                                    avg_adv_inter = None
+                                    avg_adv_only_stu = None
+                                    overlap_mask_cpu = None
+                                
+                                    if "overlap_mask" in batch.batch.keys():
+                                        overlap_mask_cpu = batch.batch["overlap_mask"].detach().cpu()
+
+                                    if overlap_mask_cpu is not None and adv_cpu.dim() == 3:
+                                        # Calculate Avg Advantage per Position for Intersection
+                                        # overlap_mask_cpu: (BS, SeqLen, K)
+                                        # adv_cpu: (BS, SeqLen, K)
+                                        # mask_cpu: (BS, SeqLen)
+                                    
+                                        # Expand mask_cpu to K
+                                        mask_cpu_k = mask_cpu.unsqueeze(-1).expand_as(overlap_mask_cpu)
+                                    
+                                        # Intersection
+                                        mask_inter = (overlap_mask_cpu > 0.5) & mask_cpu_k
+                                    
+                                        # We sum over Batch AND K for each position
+                                        sum_adv_inter = (adv_cpu * mask_inter.float()).sum(dim=(0, 2))
+                                        count_inter = mask_inter.float().sum(dim=(0, 2))
+                                    
+                                        avg_adv_inter = torch.zeros(seq_len)
+                                        valid_inter = count_inter > 0
+                                        avg_adv_inter[valid_inter] = sum_adv_inter[valid_inter] / count_inter[valid_inter]
+                                    
+                                        # Only Stu
+                                        mask_only_stu = (overlap_mask_cpu < 0.5) & mask_cpu_k
+                                    
+                                        sum_adv_only_stu = (adv_cpu * mask_only_stu.float()).sum(dim=(0, 2))
+                                        count_only_stu = mask_only_stu.float().sum(dim=(0, 2))
+                                    
+                                        avg_adv_only_stu = torch.zeros(seq_len)
+                                        valid_only_stu = count_only_stu > 0
+                                        avg_adv_only_stu[valid_only_stu] = sum_adv_only_stu[valid_only_stu] / count_only_stu[valid_only_stu]
+                                
+                                    # Convert to numpy for plotting
+                                    # We only plot positions that have at least one valid token
+                                    # Find the max position index that has valid data
+                                    if valid_pos_mask.any():
+                                        max_valid_pos = torch.where(valid_pos_mask)[0].max().item()
+                                        plot_positions = torch.arange(max_valid_pos + 1).numpy()
+                                        plot_avg_entropy = avg_entropy[:max_valid_pos + 1].numpy()
+                                        plot_avg_adv = avg_adv[:max_valid_pos + 1].numpy()
+                                    
+                                        plot_avg_adv_inter = avg_adv_inter[:max_valid_pos + 1].numpy() if avg_adv_inter is not None else None
+                                        plot_avg_adv_only_stu = avg_adv_only_stu[:max_valid_pos + 1].numpy() if avg_adv_only_stu is not None else None
+                                    else:
+                                        plot_positions = np.array([])
+                                        plot_avg_entropy = np.array([])
+                                        plot_avg_adv = np.array([])
+                                        plot_avg_adv_inter = None
+                                        plot_avg_adv_only_stu = None
+
+                                    # 3. Plot Average Teacher Entropy Line
+                                    plt.figure(figsize=(10, 6))
+                                    plt.plot(plot_positions, plot_avg_entropy)
+                                    plt.title(f"Avg Teacher Entropy vs Position (Step {self.global_steps})")
+                                    plt.xlabel("Position")
+                                    plt.ylabel("Avg Teacher Entropy")
+                                    plt.grid(True)
+                                    plt.tight_layout()
+                                    avg_entropy_plot = swanlab.Image(plt, caption=f"Avg Teacher Entropy vs Position (Step {self.global_steps})")
+                                    plt.close()
+
+                                    # 4. Plot Average Advantage Line
+                                    plt.figure(figsize=(10, 6))
+                                    plt.plot(plot_positions, plot_avg_adv, label="Total")
+                                    if plot_avg_adv_inter is not None:
+                                        plt.plot(plot_positions, plot_avg_adv_inter, label="Intersection")
+                                    if plot_avg_adv_only_stu is not None:
+                                        plt.plot(plot_positions, plot_avg_adv_only_stu, label="Only Stu")
+                                    
+                                    plt.title(f"Avg Advantage vs Position (Step {self.global_steps})")
+                                    plt.xlabel("Position")
+                                    plt.ylabel("Avg Advantage")
+                                    plt.legend()
+                                    plt.grid(True)
+                                    plt.tight_layout()
+                                    avg_adv_plot = swanlab.Image(plt, caption=f"Avg Advantage vs Position (Step {self.global_steps})")
+                                    plt.close()
+                                
+                                    # Log to SwanLab
+                                    swanlab.log({
+                                        "viz/teacher_entropy_scatter": entropy_plot,
+                                        "viz/advantage_scatter": adv_plot,
+                                        "viz/avg_teacher_entropy_line": avg_entropy_plot,
+                                        "viz/avg_advantage_line": avg_adv_plot
+                                    }, step=self.global_steps)
+                                
+                                    print(f"Logged 4 plots to SwanLab at step {self.global_steps}.")
+                                
+                                    # Free memory
+                                    del teacher_entropy_cpu, adv_cpu, mask_cpu, mask_float
+                                    del valid_positions, valid_entropy, valid_adv, positions
+                                    del sum_entropy, sum_adv, count_per_pos, avg_entropy, avg_adv
+                                    del plot_positions, plot_avg_entropy, plot_avg_adv
+                                    del entropy_plot, adv_plot, avg_entropy_plot, avg_adv_plot
+                                else:
+                                    print("teacher_entropy not found in batch. Skipping plot.")
+                                
                             except Exception as e:
-                                print(f"Error computing Top-K metrics: {e}")
+                                print(f"Error plotting/logging: {e}")
                                 import traceback
                                 traceback.print_exc()
-                        batch = full_batch
-                        del full_batch
 
-                    if self.config.trainer.get("is_plot", False) and (self.global_steps == 1 or self.global_steps % 10 == 0):
-                        try:
-                            import matplotlib.pyplot as plt
-                            import swanlab
-                            
-                            # Check if teacher_entropy is available
-                            if "teacher_entropy" in batch.batch.keys():
-                                teacher_entropy = batch.batch["teacher_entropy"]
-                                
-                                # Determine advantage to use
-                                if "token_level_advantage_direct" in batch.batch.keys():
-                                    adv = batch.batch["token_level_advantage_direct"]
-                                else:
-                                    adv = batch.batch["advantages"]
+                        self._dump_data_proto(batch, timing_raw, stage="post_advantage")
 
-                                if adv.dim() == 3:
-                                    adv = adv.sum(dim=-1)
-                                
-                                response_mask = batch.batch["response_mask"]
-                                
-                                # Move to CPU and detach
-                                teacher_entropy_cpu = teacher_entropy.detach().cpu()
-                                adv_cpu = adv.detach().cpu()
-                                mask_cpu = response_mask.detach().cpu().bool()
-                                
-                                # Create position indices
-                                batch_size, seq_len = teacher_entropy_cpu.shape
-                                positions = torch.arange(seq_len).unsqueeze(0).expand(batch_size, seq_len)
-                                
-                                # Filter using mask
-                                valid_indices = mask_cpu
-                                valid_positions = positions[valid_indices].numpy()
-                                valid_entropy = teacher_entropy_cpu[valid_indices].numpy()
-                                valid_adv = adv_cpu[valid_indices].numpy()
-                                
-                                # 1. Plot Teacher Entropy Scatter
-                                plt.figure(figsize=(10, 6))
-                                plt.scatter(valid_positions, valid_entropy, alpha=0.05, s=1)
-                                plt.title(f"Teacher Entropy vs Position (Step {self.global_steps})")
-                                plt.xlabel("Position")
-                                plt.ylabel("Teacher Entropy")
-                                plt.tight_layout()
-                                entropy_plot = swanlab.Image(plt, caption=f"Teacher Entropy vs Position (Step {self.global_steps})")
-                                plt.close()
-                                
-                                # 2. Plot Advantage Scatter
-                                plt.figure(figsize=(10, 6))
-                                plt.scatter(valid_positions, valid_adv, alpha=0.05, s=1)
-                                plt.title(f"Advantage vs Position (Step {self.global_steps})")
-                                plt.xlabel("Position")
-                                plt.ylabel("Advantage")
-                                plt.tight_layout()
-                                adv_plot = swanlab.Image(plt, caption=f"Advantage vs Position (Step {self.global_steps})")
-                                plt.close()
-
-                                # Compute Average per Position
-                                # Need to handle masking correctly.
-                                # Use float tensor for mask to sum counts
-                                mask_float = mask_cpu.float()
-                                
-                                # Sum values per position
-                                sum_entropy = (teacher_entropy_cpu * mask_float).sum(dim=0)
-                                sum_adv = (adv_cpu * mask_float).sum(dim=0)
-                                count_per_pos = mask_float.sum(dim=0)
-                                
-                                # Avoid division by zero
-                                valid_pos_mask = count_per_pos > 0
-                                avg_entropy = torch.zeros_like(sum_entropy)
-                                avg_adv = torch.zeros_like(sum_adv)
-                                
-                                avg_entropy[valid_pos_mask] = sum_entropy[valid_pos_mask] / count_per_pos[valid_pos_mask]
-                                avg_adv[valid_pos_mask] = sum_adv[valid_pos_mask] / count_per_pos[valid_pos_mask]
-
-                                # --- New Split Advantage Plots ---
-                                avg_adv_inter = None
-                                avg_adv_only_stu = None
-                                overlap_mask_cpu = None
-                                
-                                if "overlap_mask" in batch.batch.keys():
-                                    overlap_mask_cpu = batch.batch["overlap_mask"].detach().cpu()
-
-                                if overlap_mask_cpu is not None and adv_cpu.dim() == 3:
-                                    # Calculate Avg Advantage per Position for Intersection
-                                    # overlap_mask_cpu: (BS, SeqLen, K)
-                                    # adv_cpu: (BS, SeqLen, K)
-                                    # mask_cpu: (BS, SeqLen)
-                                    
-                                    # Expand mask_cpu to K
-                                    mask_cpu_k = mask_cpu.unsqueeze(-1).expand_as(overlap_mask_cpu)
-                                    
-                                    # Intersection
-                                    mask_inter = (overlap_mask_cpu > 0.5) & mask_cpu_k
-                                    
-                                    # We sum over Batch AND K for each position
-                                    sum_adv_inter = (adv_cpu * mask_inter.float()).sum(dim=(0, 2))
-                                    count_inter = mask_inter.float().sum(dim=(0, 2))
-                                    
-                                    avg_adv_inter = torch.zeros(seq_len)
-                                    valid_inter = count_inter > 0
-                                    avg_adv_inter[valid_inter] = sum_adv_inter[valid_inter] / count_inter[valid_inter]
-                                    
-                                    # Only Stu
-                                    mask_only_stu = (overlap_mask_cpu < 0.5) & mask_cpu_k
-                                    
-                                    sum_adv_only_stu = (adv_cpu * mask_only_stu.float()).sum(dim=(0, 2))
-                                    count_only_stu = mask_only_stu.float().sum(dim=(0, 2))
-                                    
-                                    avg_adv_only_stu = torch.zeros(seq_len)
-                                    valid_only_stu = count_only_stu > 0
-                                    avg_adv_only_stu[valid_only_stu] = sum_adv_only_stu[valid_only_stu] / count_only_stu[valid_only_stu]
-                                
-                                # Convert to numpy for plotting
-                                # We only plot positions that have at least one valid token
-                                # Find the max position index that has valid data
-                                if valid_pos_mask.any():
-                                    max_valid_pos = torch.where(valid_pos_mask)[0].max().item()
-                                    plot_positions = torch.arange(max_valid_pos + 1).numpy()
-                                    plot_avg_entropy = avg_entropy[:max_valid_pos + 1].numpy()
-                                    plot_avg_adv = avg_adv[:max_valid_pos + 1].numpy()
-                                    
-                                    plot_avg_adv_inter = avg_adv_inter[:max_valid_pos + 1].numpy() if avg_adv_inter is not None else None
-                                    plot_avg_adv_only_stu = avg_adv_only_stu[:max_valid_pos + 1].numpy() if avg_adv_only_stu is not None else None
-                                else:
-                                    plot_positions = np.array([])
-                                    plot_avg_entropy = np.array([])
-                                    plot_avg_adv = np.array([])
-                                    plot_avg_adv_inter = None
-                                    plot_avg_adv_only_stu = None
-
-                                # 3. Plot Average Teacher Entropy Line
-                                plt.figure(figsize=(10, 6))
-                                plt.plot(plot_positions, plot_avg_entropy)
-                                plt.title(f"Avg Teacher Entropy vs Position (Step {self.global_steps})")
-                                plt.xlabel("Position")
-                                plt.ylabel("Avg Teacher Entropy")
-                                plt.grid(True)
-                                plt.tight_layout()
-                                avg_entropy_plot = swanlab.Image(plt, caption=f"Avg Teacher Entropy vs Position (Step {self.global_steps})")
-                                plt.close()
-
-                                # 4. Plot Average Advantage Line
-                                plt.figure(figsize=(10, 6))
-                                plt.plot(plot_positions, plot_avg_adv, label="Total")
-                                if plot_avg_adv_inter is not None:
-                                    plt.plot(plot_positions, plot_avg_adv_inter, label="Intersection")
-                                if plot_avg_adv_only_stu is not None:
-                                    plt.plot(plot_positions, plot_avg_adv_only_stu, label="Only Stu")
-                                    
-                                plt.title(f"Avg Advantage vs Position (Step {self.global_steps})")
-                                plt.xlabel("Position")
-                                plt.ylabel("Avg Advantage")
-                                plt.legend()
-                                plt.grid(True)
-                                plt.tight_layout()
-                                avg_adv_plot = swanlab.Image(plt, caption=f"Avg Advantage vs Position (Step {self.global_steps})")
-                                plt.close()
-                                
-                                # Log to SwanLab
-                                swanlab.log({
-                                    "viz/teacher_entropy_scatter": entropy_plot,
-                                    "viz/advantage_scatter": adv_plot,
-                                    "viz/avg_teacher_entropy_line": avg_entropy_plot,
-                                    "viz/avg_advantage_line": avg_adv_plot
-                                }, step=self.global_steps)
-                                
-                                print(f"Logged 4 plots to SwanLab at step {self.global_steps}.")
-                                
-                                # Free memory
-                                del teacher_entropy_cpu, adv_cpu, mask_cpu, mask_float
-                                del valid_positions, valid_entropy, valid_adv, positions
-                                del sum_entropy, sum_adv, count_per_pos, avg_entropy, avg_adv
-                                del plot_positions, plot_avg_entropy, plot_avg_adv
-                                del entropy_plot, adv_plot, avg_entropy_plot, avg_adv_plot
-                            else:
-                                print("teacher_entropy not found in batch. Skipping plot.")
-                                
-                        except Exception as e:
-                            print(f"Error plotting/logging: {e}")
-                            import traceback
-                            traceback.print_exc()
-
-                    self._dump_data_proto(batch, timing_raw, stage="post_advantage")
-
-                    # Pop unused keys to save memory before PPO update
-                    keys_to_pop = [
-                        "teacher_on_student_log_probs",
-                        "teacher_top_k_ids",
-                        "teacher_top_k_log_probs",
-                        "teacher_entropy",
-                        "overlap_mask",
-                        "teacher_in_student_mask",
-                        "student_log_probs_on_teacher_ids",
-                    ]
-                    for key in keys_to_pop:
-                        if key == "teacher_on_student_log_probs" and (
-                            self.student_teacher_pipeline
-                            or self.config.actor_rollout_ref.actor.get("opd_refresh_advantage", False)
-                        ):
-                            continue  # The learner refreshes OPD against its current weights.
-                        if key == "overlap_mask" and self.large_batch and (
-                            self.config.actor_rollout_ref.rollout.get("top_k_strategy") == "top_p_intersec"
-                        ):
-                            continue  # The refresh needs the routed teacher's fixed nucleus mask.
-                        if key in batch.batch.keys():
-                            batch.batch.pop(key)
-
-                    # update critic
-                    if self.use_critic:
-                        with marked_timer("update_critic", timing_raw, color="pink"):
-                            critic_output = self.critic_wg.update_critic(batch)
-                        critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
-                        metrics.update(critic_output_metrics)
-
-                    # implement critic warmup
-                    if self.config.trainer.critic_warmup <= self.global_steps:
-                        # update actor
-                        with marked_timer("update_actor", timing_raw, color="red"):
-                            batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
-                            actor_config = self.config.actor_rollout_ref.actor
-                            if actor_config.get("use_kl_loss", False) and actor_config.get(
-                                "adaptive_kl_loss_coef", False
+                        # Pop unused keys to save memory before PPO update
+                        keys_to_pop = [
+                            "teacher_on_student_log_probs",
+                            "teacher_top_k_ids",
+                            "teacher_top_k_log_probs",
+                            "teacher_entropy",
+                            "overlap_mask",
+                            "teacher_in_student_mask",
+                            "student_log_probs_on_teacher_ids",
+                        ]
+                        for key in keys_to_pop:
+                            if key == "teacher_on_student_log_probs" and (
+                                self.student_teacher_pipeline
+                                or self.config.actor_rollout_ref.actor.get("opd_refresh_advantage", False)
                             ):
-                                reward_key = actor_config.get(
-                                    "adaptive_kl_loss_reward_key", "delta_opd/weighted_reward_mean"
-                                )
-                                if reward_key in metrics:
-                                    old_kl_coef = float(actor_config.kl_loss_coef)
-                                    new_kl_coef = update_kl_loss_coef_from_reward(
-                                        current_coef=old_kl_coef,
-                                        reward_mean=float(metrics[reward_key]),
-                                        eps=float(actor_config.get("adaptive_kl_loss_eps", 0.02)),
-                                        min_coef=float(actor_config.get("adaptive_kl_loss_min_coef", 0.5)),
-                                        max_coef=float(actor_config.get("adaptive_kl_loss_max_coef", 2.5)),
+                                continue  # The learner refreshes OPD against its current weights.
+                            if key == "overlap_mask" and self.large_batch and (
+                                self.config.actor_rollout_ref.rollout.get("top_k_strategy") == "top_p_intersec"
+                            ):
+                                continue  # The refresh needs the routed teacher's fixed nucleus mask.
+                            if key in batch.batch.keys():
+                                batch.batch.pop(key)
+
+                        # update critic
+                        if self.use_critic:
+                            with marked_timer("update_critic", timing_raw, color="pink"):
+                                critic_output = self.critic_wg.update_critic(batch)
+                            critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
+                            metrics.update(critic_output_metrics)
+
+                        # implement critic warmup
+                        if self.config.trainer.critic_warmup <= self.global_steps:
+                            # update actor
+                            with marked_timer("update_actor", timing_raw, color="red"):
+                                batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                                actor_config = self.config.actor_rollout_ref.actor
+                                if actor_config.get("use_kl_loss", False) and actor_config.get(
+                                    "adaptive_kl_loss_coef", False
+                                ):
+                                    reward_key = actor_config.get(
+                                        "adaptive_kl_loss_reward_key", "delta_opd/weighted_reward_mean"
                                     )
-                                    actor_config.kl_loss_coef = new_kl_coef
-                                    metrics["actor/adaptive_kl_loss_reward"] = float(metrics[reward_key])
-                                    metrics["actor/adaptive_kl_coef_before"] = old_kl_coef
-                                    metrics["actor/adaptive_kl_coef_after"] = new_kl_coef
+                                    if reward_key in metrics:
+                                        old_kl_coef = float(actor_config.kl_loss_coef)
+                                        new_kl_coef = update_kl_loss_coef_from_reward(
+                                            current_coef=old_kl_coef,
+                                            reward_mean=float(metrics[reward_key]),
+                                            eps=float(actor_config.get("adaptive_kl_loss_eps", 0.02)),
+                                            min_coef=float(actor_config.get("adaptive_kl_loss_min_coef", 0.5)),
+                                            max_coef=float(actor_config.get("adaptive_kl_loss_max_coef", 2.5)),
+                                        )
+                                        actor_config.kl_loss_coef = new_kl_coef
+                                        metrics["actor/adaptive_kl_loss_reward"] = float(metrics[reward_key])
+                                        metrics["actor/adaptive_kl_coef_before"] = old_kl_coef
+                                        metrics["actor/adaptive_kl_coef_after"] = new_kl_coef
+                                    else:
+                                        metrics["actor/adaptive_kl_loss_missing_reward"] = 1
+                                batch.meta_info["actor_kl_loss_coef"] = float(actor_config.kl_loss_coef)
+                                if self.large_batch:
+                                    # Free what the rest of the step does not read before serializing the
+                                    # dispatch (scoring keys popped from batch, metric temporaries: ~20 GB).
+                                    _release_step_data(locals(), keep_batch=True)
+                                    if os.environ.get("OPENMOPD_PHASE_LOG", "0") == "1":
+                                        _report_step_data(locals(), "before update_actor")
+                                    # Send only what update_policy reads (host memory / serialization).
+                                    _actor_keys = [k for k in (
+                                        "responses", "response_mask", "input_ids", "attention_mask", "position_ids",
+                                        "old_log_probs", "advantages", "ref_log_prob", "rollout_is_weights",
+                                        "format_mask", "domain_loss_weight", "student_top_k_log_probs",
+                                        "teacher_on_student_log_probs", "student_top_k_ids", "overlap_mask",
+                                    ) if k in batch.batch.keys()]
+                                    actor_output = self.actor_rollout_wg.update_actor(
+                                        batch.select(batch_keys=_actor_keys, non_tensor_batch_keys=[])
+                                    )
                                 else:
-                                    metrics["actor/adaptive_kl_loss_missing_reward"] = 1
-                            batch.meta_info["actor_kl_loss_coef"] = float(actor_config.kl_loss_coef)
-                            if self.large_batch:
-                                # Free what the rest of the step does not read before serializing the
-                                # dispatch (scoring keys popped from batch, metric temporaries: ~20 GB).
-                                _release_step_data(locals(), keep_batch=True)
-                                if os.environ.get("OPENMOPD_PHASE_LOG", "0") == "1":
-                                    _report_step_data(locals(), "before update_actor")
-                                # Send only what update_policy reads (host memory / serialization).
-                                _actor_keys = [k for k in (
-                                    "responses", "response_mask", "input_ids", "attention_mask", "position_ids",
-                                    "old_log_probs", "advantages", "ref_log_prob", "rollout_is_weights",
-                                    "format_mask", "domain_loss_weight", "student_top_k_log_probs",
-                                    "teacher_on_student_log_probs", "student_top_k_ids", "overlap_mask",
-                                ) if k in batch.batch.keys()]
-                                actor_output = self.actor_rollout_wg.update_actor(
-                                    batch.select(batch_keys=_actor_keys, non_tensor_batch_keys=[])
-                                )
-                            else:
-                                actor_output = self.actor_rollout_wg.update_actor(batch)
-                        actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
-                        metrics.update(actor_output_metrics)
+                                    actor_output = self.actor_rollout_wg.update_actor(batch)
+                            actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                            metrics.update(actor_output_metrics)
 
                 if is_last_step and self.student_teacher_pipeline:
                     with marked_timer("flush_pipeline", timing_raw):
@@ -4053,7 +4076,12 @@ class RayPPOTrainer:
                     }
                 )
                 # collect metrics
-                metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
+                if self.full_vocab_rkl:
+                    from verl.workers.rkl_training import length_metrics
+
+                    metrics.update(length_metrics(batch))
+                else:
+                    metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
                 metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
                 # TODO: implement actual tflpo and theoretical tflpo
                 n_gpus = self.resource_pool_manager.get_n_gpus()
